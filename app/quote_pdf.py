@@ -588,23 +588,33 @@ def _draw_row(page, y, row, fonts, zebra, images=None, links=None):
     return y + height, drawn
 
 
+def total_rows(sums, currency):
+    """The lines printed above TOTAL, in the order the page prints them.
+
+    The shipping comes after the discount and before the total, because it is
+    added to what the cards come to rather than taken off it. Printed the
+    other way round, a customer adds the shipping a second time and the
+    total on the page stops being the total they were quoted.
+    """
+    rows = [("Subtotal", quote_model.money(sums["subtotal"], currency))]
+    if sums["discount"]:
+        rows.append((sums["discount_label"],
+                     "\u2212" + quote_model.money(sums["discount"], currency)))
+    if sums.get("shipping"):
+        rows.append(("Shipping", quote_model.money(sums["shipping"],
+                                                   currency)))
+    return rows
+
+
 def _draw_totals(page, quote, fonts, y):
-    """Subtotal, the discount, and the total in a bar of the theme colour."""
+    """Subtotal, the discount, the shipping and the total in a bar."""
     sums = quote_model.totals(quote)
     currency = quote.get("currency") or ""
     right = page.right
     box_left = right - int((right - page.margin) * 0.42)
     body = fonts["body"]
     amount_font = fonts["body_bold"]
-    for label, value in (("Subtotal", quote_model.money(sums["subtotal"],
-                                                        currency)),):
-        page.draw.text((box_left, y), label, font=body, fill=SOFT)
-        page.draw.text((right - page.text_width(value, amount_font), y), value,
-                       font=amount_font, fill=INK)
-        y += page.pt(17)
-    if sums["discount"]:
-        label = sums["discount_label"]
-        value = "\u2212" + quote_model.money(sums["discount"], currency)
+    for label, value in total_rows(sums, currency):
         page.draw.text((box_left, y), label, font=body, fill=SOFT)
         page.draw.text((right - page.text_width(value, amount_font), y), value,
                        font=amount_font, fill=INK)

@@ -135,6 +135,18 @@ def discount_label(quote):
     return "Discount"
 
 
+def shipping_amount(quote):
+    """The shipping charged on this quote - nothing when the box was empty.
+
+    It is typed on the quote rather than taken from the batch's flat rate,
+    because what a parcel costs depends on where it is going and how many
+    cards are in it; the flat rate is a marketplace default, not a promise to
+    this customer. A box that cannot be read as money is no charge, the way a
+    price that cannot be read is no price.
+    """
+    return parse_money((quote or {}).get("shipping")) or 0.0
+
+
 def totals(quote):
     """Everything the page prints at the bottom, worked out once."""
     items = items_of(quote)
@@ -150,9 +162,14 @@ def totals(quote):
         subtotal += total
     subtotal = round(subtotal, 2)
     discount = discount_amount(quote)
+    shipping = shipping_amount(quote)
+    #  Shipping is added after the discount, never sunk into the subtotal:
+    #  the customer reads the cards, sees what came off them and sees what
+    #  the parcel costs, and the three add up to the total on the bar.
     return {"subtotal": subtotal, "discount": discount,
             "discount_label": discount_label(quote),
-            "total": round(max(0.0, subtotal - discount), 2),
+            "shipping": shipping,
+            "total": round(max(0.0, subtotal - discount) + shipping, 2),
             "lines": len(items), "units": units, "unpriced": unpriced}
 
 
@@ -176,6 +193,7 @@ def new_quote(number="", today=None, currency="C$", company="", valid_days=None)
         "customer": {"name": "", "email": "", "phone": "", "address": ""},
         "items": [],
         "discount": {"kind": "", "value": 0.0},
+        "shipping": 0.0,
         "notes": "",
         "look": {"company": company or "", "contact": "", "color": DEFAULT_COLOR,
                  "logo": ""},
@@ -223,6 +241,9 @@ def normalise(quote):
         quote["discount"]["value"] = 0.0
     kind = str(quote["discount"].get("kind") or "").lower()
     quote["discount"]["kind"] = kind if kind in ("percent", "amount") else ""
+    #  Shipping is a number on the quote itself, not a block: a quote file
+    #  written before there was a shipping line has none, and reads as zero.
+    quote["shipping"] = shipping_amount(quote)
     return quote
 
 
@@ -838,6 +859,8 @@ def order_payload(quote, status="pending"):
 
     The prices on the quote are *not* sent: WooCommerce prices a line from
     the product itself, so an order always costs what the shop says today.
+    The discount and the shipping are, as fee lines, because those two are
+    the quote's own figures rather than the shop's.
     That is checked instead - :func:`create_order` reads the total back and
     names any difference, which is the only honest way to find out that a
     card was repriced after the quote went out.
@@ -855,9 +878,17 @@ def order_payload(quote, status="pending"):
                "line_items": [{"product_id": int(item["product_id"]),
                                "quantity": item_quantity(item)}
                               for item in items]}
+    #  The discount and the shipping are both fee lines: the one the site
+    #  takes off, the other it adds on. Sending the shipping this way is what
+    #  makes the order total the same figure the customer holds on paper.
+    fees = []
     if sums["discount"] > 0:
-        payload["fee_lines"] = [{"name": sums["discount_label"],
-                                 "total": "%.2f" % -sums["discount"]}]
+        fees.append({"name": sums["discount_label"],
+                     "total": "%.2f" % -sums["discount"]})
+    if sums["shipping"] > 0:
+        fees.append({"name": "Shipping", "total": "%.2f" % sums["shipping"]})
+    if fees:
+        payload["fee_lines"] = fees
     billing = billing_payload(quote)
     if billing:
         payload["billing"] = billing
@@ -912,7 +943,8 @@ def create_order(quote, site, key, secret, api=None, timeout=60):
     note = ""
     if difference:
         note = ("The order came to %s but the quote says %s - a price changed "
-                "on the website after the quote was written."
+                "on the website after the quote was written, or the shipping "
+                "line did not come through."
                 % (money(kept, quote.get("currency")),
                    money(sums["total"], quote.get("currency"))))
     return {"order": order, "total": kept, "quoted": sums["total"],
@@ -969,6 +1001,8 @@ def as_text(quote):
     if sums["discount"]:
         lines.append("%s  -%s" % (sums["discount_label"],
                                   money(sums["discount"], currency)))
+    if sums["shipping"]:
+        lines.append("Shipping  %s" % money(sums["shipping"], currency))
     lines.append("TOTAL     %s" % money(sums["total"], currency))
     if sums["unpriced"]:
         lines.append("(%d card%s on this quote has no price yet)"

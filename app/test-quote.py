@@ -114,6 +114,46 @@ def test_sums():
     check("a discount that is not a number is no discount",
           quote_model.totals(q)["discount"] == 0, q["discount"])
 
+    #  Shipping was the line a customer could not find: the cards, the
+    #  discount, then a total that was a parcel higher than the subtotal with
+    #  nothing on the page to say why.
+    q = sample()
+    check("a quote with no shipping charges none",
+          quote_model.totals(q)["shipping"] == 0, quote_model.totals(q))
+    q["shipping"] = 12.5
+    sums = quote_model.totals(q)
+    check("shipping is added on top of the cards", sums["shipping"] == 12.5,
+          sums)
+    check("so the total is the subtotal plus the shipping",
+          sums["total"] == 22.0, sums)
+    q["discount"] = {"kind": "percent", "value": 10}
+    sums = quote_model.totals(q)
+    check("shipping comes on top of the discount, never instead of it",
+          sums["total"] == 21.05, sums)
+    q["shipping"] = " $3.25 "
+    check("a shipping figure typed with a dollar sign is read",
+          quote_model.totals(q)["shipping"] == 3.25,
+          quote_model.totals(q)["shipping"])
+    q["shipping"] = "-5"
+    check("negative shipping is no charge, the way a negative price is no price",
+          quote_model.totals(q)["shipping"] == 0, quote_model.totals(q))
+    q["shipping"] = "postage"
+    check("shipping that is not money is no charge, not a traceback",
+          quote_model.totals(q)["shipping"] == 0, quote_model.totals(q))
+    q = sample()
+    q["discount"] = {"kind": "amount", "value": 500}
+    q["shipping"] = 9.95
+    check("a discount that eats the subtotal leaves the shipping to pay",
+          quote_model.totals(q)["total"] == 9.95, quote_model.totals(q))
+    q = sample()
+    q["shipping"] = "12.50"
+    kept = quote_model.normalise({"items": q["items"], "shipping": q["shipping"]})
+    check("shipping is kept as a number down the quote file",
+          kept["shipping"] == 12.5, kept.get("shipping"))
+    old_file = quote_model.normalise({"items": q["items"]})
+    check("a quote file written before there was a shipping line reads as none",
+          old_file["shipping"] == 0, old_file.get("shipping"))
+
     q = sample()
     quote_model.set_quantity(q, 0, 3)
     sums = quote_model.totals(q)
@@ -554,6 +594,30 @@ def test_order():
     check("no discount means no fee line at all",
           "fee_lines" not in quote_model.order_payload(q_without_discount), "")
 
+    shipped = sample()
+    shipped["discount"] = {"kind": "percent", "value": 10}
+    shipped["shipping"] = 12.5
+    payload = quote_model.order_payload(shipped)
+    check("the shipping is a fee line the site adds on",
+          payload["fee_lines"] == [{"name": "Discount 10%", "total": "-0.95"},
+                                   {"name": "Shipping", "total": "12.50"}],
+          payload.get("fee_lines"))
+    check("and the total the order has to match is the quote's own",
+          quote_model.totals(shipped)["total"] == 21.05,
+          quote_model.totals(shipped))
+    api = FakeOrderApi(total="21.05")
+    result = quote_model.create_order(shipped, "https://shop.example", "ck",
+                                      "cs", api=api)
+    check("an order that kept the shipping is not questioned",
+          result["difference"] is None and result["note"] == "", result)
+    api = FakeOrderApi(total="8.55")
+    result = quote_model.create_order(shipped, "https://shop.example", "ck",
+                                      "cs", api=api)
+    check("an order that dropped the shipping is named, not hidden",
+          result["difference"] == -12.5, result)
+    check("and the note says the shipping can be what moved the total",
+          "shipping" in result["note"], result["note"])
+
     hand = quote_model.new_quote()
     quote_model.add_item(hand, {"name": "Typed card", "price": "5"})
     try:
@@ -685,6 +749,31 @@ def test_pdf(root):
     info = quote_pdf.render(empty, root / "empty.pdf", dpi=110)
     check("a quote with no cards still prints, saying so",
           info["pages"] == 1 and info["path"].is_file(), info)
+
+    #  The total column: the shipping has to sit between the discount and the
+    #  total, or a customer who adds the lines down the page gets a different
+    #  figure from the one on the bar.
+    plain = sample()
+    check("a quote with no shipping prints no shipping line",
+          [label for label, _value in
+           quote_pdf.total_rows(quote_model.totals(plain), "C$")]
+          == ["Subtotal"], "")
+    shipped = sample()
+    shipped["discount"] = {"kind": "percent", "value": 10}
+    shipped["shipping"] = 12.5
+    sums = quote_model.totals(shipped)
+    rows = quote_pdf.total_rows(sums, "C$")
+    check("subtotal, the discount, then the shipping - in that order",
+          [label for label, _value in rows]
+          == ["Subtotal", "Discount 10%", "Shipping"], rows)
+    check("the discount comes off and the shipping goes on",
+          rows[1][1].startswith("\u2212") and rows[2][1] == "C$12.50", rows)
+    check("and the three lines really do add up to the total",
+          round(sums["subtotal"] - sums["discount"] + sums["shipping"], 2)
+          == sums["total"], sums)
+    info = quote_pdf.render(shipped, root / "shipping.pdf", dpi=110)
+    check("a quote with shipping still prints on one page",
+          info["path"].is_file() and info["pages"] == 1, info)
 
     check("a page is A4", quote_pdf.build_pages(sample(), dpi=100)[0].size
           == (827, 1169), quote_pdf.build_pages(sample(), dpi=100)[0].size)
@@ -981,6 +1070,15 @@ def build(app):
         w for w in parts["discount"].master.walk()
         if w is not parts["discount"] and w._kw.get("width") == 8
         and w._kw.get("textvariable") is not None)._kw["textvariable"]
+    #  The shipping row is its own line under the discount, so it is found by
+    #  the label beside its box rather than by its width.
+    shipping_row = next(
+        w for w in who.walk()
+        if any(str(child._kw.get("text") or "") == "Shipping:"
+               for child in w.children))
+    parts["shipping"] = next(
+        child._kw["textvariable"] for child in shipping_row.children
+        if child._kw.get("textvariable") is not None)
     look = areas["4"]
     parts["company"] = next(w for w in look.walk()
                             if w._kw.get("width") == 24)._kw["textvariable"]
@@ -1235,6 +1333,7 @@ def test_panel(root):
         parts["texts"][1].insert("1.0", "Prices in Canadian dollars.")
         parts["discount"]._kw["textvariable"].set("Percent")
         parts["discount_value"].set("10")
+        parts["shipping"].set("12.50")
         parts["colour"].set("#C62828")
         parts["logo"].set(str(root / "logo.png"))
         parts["company"].set("Piskun Cards")
@@ -1259,8 +1358,13 @@ def test_panel(root):
         check("and the colour and logo that were chosen",
               data["look"]["color"] == "#C62828"
               and data["look"]["logo"].endswith("logo.png"), data["look"])
-        check("the total on the screen is the discounted one",
-              "TOTAL C$16.65" in (parts["totals"].cget("text") or ""),
+        check("the shipping is saved with the quote",
+              data["shipping"] == 12.5, data.get("shipping"))
+        check("the total on the screen is the discounted one, plus the parcel",
+              "TOTAL C$29.15" in (parts["totals"].cget("text") or ""),
+              parts["totals"].cget("text"))
+        check("and the summary names the shipping it added",
+              "shipping C$12.50" in (parts["totals"].cget("text") or ""),
               parts["totals"].cget("text"))
         check("the sort that was chosen is remembered for the next quote",
               app.settings.get("quote_sort") == "newest",
@@ -1279,6 +1383,8 @@ def test_panel(root):
         check("the quote can be copied out whole",
               "Dana Whitfield" in app.clipboard and "TOTAL" in app.clipboard,
               app.clipboard[:120])
+        check("and the shipping is on the text that gets pasted",
+              "Shipping  C$12.50" in app.clipboard, app.clipboard[-200:])
 
         #  -- re-pricing
         asks.clear()
@@ -1313,6 +1419,11 @@ def test_panel(root):
         check("and the quote now says it became an order",
               after["status"] == "ordered" and after["order_number"] == "4321",
               after["status"])
+        check("the order carried the shipping as a fee line",
+              any(str(row.get("name")) == "Shipping"
+                  and str(row.get("total")) == "12.50"
+                  for row in api.sent[0]["payload"].get("fee_lines") or []),
+              api.sent[0]["payload"].get("fee_lines"))
         check("the console says the order went through",
               any("is order #4321" in text for _tag, text in app.lines),
               app.lines[-3:])

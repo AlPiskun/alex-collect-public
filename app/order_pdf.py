@@ -312,7 +312,7 @@ def document(quote=None, order=None, look=None, currency="", today=None):
         sums = {"subtotal": totals.get("subtotal"),
                 "discount": totals.get("discount") or 0.0,
                 "discount_label": totals.get("discount_label") or "Discount",
-                "discount_lines": [], "shipping": 0.0,
+                "discount_lines": [], "shipping": totals.get("shipping") or 0.0,
                 "shipping_label": "Shipping",
                 "tax": 0.0, "other": 0.0, "total": totals.get("total")}
 
