@@ -84,7 +84,7 @@ from user_settings import (default_scan_dir, has_woo_credentials,
                            restrict_file_permissions, site_admin_url,
                            sync_site_url_to_woo_keys)
 
-VERSION = "3.56"
+VERSION = "3.57"
 
 DEFAULT_SCAN_DIR = default_scan_dir()
 APP_NAME = "Alex Collect Control Panel"
@@ -15248,6 +15248,7 @@ def build_quote(parent, app):
     phone_var = tk.StringVar(value="")
     discount_kind = tk.StringVar(value="")
     discount_value = tk.StringVar(value="")
+    shipping_value = tk.StringVar(value="")
     search_var = tk.StringVar(value="")
     saved_var = tk.StringVar(value="")
     #  The order the matches are shown in, remembered between quotes: someone
@@ -15350,8 +15351,8 @@ def build_quote(parent, app):
     totals_label.pack(anchor="w", pady=(4, 0))
 
     #  -- 3. the customer ---------------------------------------------------
-    who = ttk.LabelFrame(parent, text="3. The customer, the discount and the "
-                                      "notes", padding=6)
+    who = ttk.LabelFrame(parent, text="3. The customer, the discount, the "
+                                      "shipping and the notes", padding=6)
     who.pack(fill="x", pady=(0, 6))
     who_form = ttk.Frame(who)
     who_form.pack(fill="x")
@@ -15377,6 +15378,14 @@ def build_quote(parent, app):
         side="left")
     ttk.Label(discount_row, text="empty for none - a percentage of the "
                                  "subtotal, or a flat amount off",
+              style="Dim.TLabel").pack(side="left", padx=(6, 0))
+    shipping_row = ttk.Frame(who)
+    shipping_row.pack(fill="x", pady=(6, 0))
+    ttk.Label(shipping_row, text="Shipping:").pack(side="left")
+    ttk.Entry(shipping_row, textvariable=shipping_value, width=8).pack(
+        side="left", padx=(4, 6))
+    ttk.Label(shipping_row, text="empty for none - charged on its own line "
+                                 "between the discount and the total",
               style="Dim.TLabel").pack(side="left", padx=(6, 0))
     ttk.Label(who, text="Notes printed under the total:").pack(anchor="w",
                                                                pady=(6, 0))
@@ -15466,6 +15475,10 @@ def build_quote(parent, app):
                 current["discount"]["value"] = max(0.0, float(text))
             except ValueError:
                 current["discount"]["value"] = 0.0
+        #  Shipping is money on the quote, not the batch's flat rate: what a
+        #  parcel costs to this address is not what the import defaults say.
+        charged = quote_model.parse_money(shipping_value.get())
+        current["shipping"] = round(charged, 2) if charged else 0.0
         current.setdefault("look", {})
         current["look"].update({"company": company_var.get().strip(),
                                 "contact": read_box(contact_box),
@@ -15488,6 +15501,8 @@ def build_quote(parent, app):
             kind, ""))
         value = discount.get("value") or 0
         discount_value.set("" if not value else ("%g" % value))
+        charged = current.get("shipping") or 0
+        shipping_value.set("" if not charged else ("%.2f" % charged))
         company_var.set(look_value("company"))
         write_box(contact_box, look_value("contact"))
         colour_var.set(look_value("color", DEFAULT_QUOTE_COLOR))
@@ -15528,6 +15543,9 @@ def build_quote(parent, app):
             bits.append("%s -%s" % (sums["discount_label"],
                                     quote_model.money(sums["discount"],
                                                       currency)))
+        if sums["shipping"]:
+            bits.append("shipping %s" % quote_model.money(sums["shipping"],
+                                                          currency))
         bits.append("TOTAL %s" % quote_model.money(sums["total"], currency))
         if sums["unpriced"]:
             bits.append("%d with no price yet" % sums["unpriced"])

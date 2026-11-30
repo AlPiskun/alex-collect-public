@@ -188,6 +188,18 @@ def test_facts():
     check("a quote with no order keeps its address as the lines typed",
           from_saved["customer"]["address"] ==
           "18 Maple Row\nOrangeville, ON L9W 2C3", from_saved["customer"])
+    #  A quote's shipping is the quote's own figure - there is no order to
+    #  read a ``shipping_total`` from - so it has to come across with it, or
+    #  the sheet totals the quote while printing no line that explains it.
+    saved["shipping"] = 12.5
+    shipped = order_pdf.document(quote=saved)
+    check("a quote's shipping is carried onto the sheet it prints",
+          shipped["shipping"] == 12.5, shipped.get("shipping"))
+    check("and the sheet's own total still adds up",
+          round(shipped["subtotal"] - shipped["discount"] + shipped["shipping"]
+                + shipped["tax"] + shipped["other"], 2) == shipped["total"],
+          (shipped["subtotal"], shipped["discount"], shipped["shipping"],
+           shipped["total"]))
     saved_page = order_pdf.build_pages(from_saved, dpi=100)[0][0]
     saved_spans = _ink_spans(saved_page, quote_pdf.Page(100).margin,
                              quote_pdf.Page(100).right - 200, 0,
