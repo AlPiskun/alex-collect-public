@@ -54,6 +54,40 @@ def check(name, cond, extra=""):
         print("  FAIL  %s %s" % (name, extra))
 
 
+def bar_span(image, colour):
+    """The lowest block of the theme colour - the TOTAL bar - as ``(top, low)``.
+
+    Read off the pixels because the bar is drawn, not typed: a bar pushed
+    under the footer is still in the image, but the white footer band is
+    painted over it, so what comes back is a sliver or nothing at all. A row
+    counts when most of the width is the colour, which the letters on the bar
+    are not - they are white, and would break a single column in two.
+    """
+    left, right = int(image.width * 0.56), int(image.width * 0.94)
+    step = 4
+    rows = []
+    #  The letterhead band is the same colour and runs full width, so the
+    #  search starts under it - otherwise the band itself answers for a bar
+    #  that was never drawn.
+    start = quote_pdf.band_bottom(image) + 2
+    for y in range(start, image.height):
+        hits = sum(1 for x in range(left, right, step)
+                   if image.getpixel((x, y)) == colour)
+        if hits > (right - left) // (step * 2):
+            rows.append(y)
+    blocks, block = [], []
+    for y in rows:
+        if block and y == block[-1] + 1:
+            block.append(y)
+            continue
+        if block:
+            blocks.append(block)
+        block = [y]
+    if block:
+        blocks.append(block)
+    return (min(blocks[-1]), max(blocks[-1])) if blocks else (0, 0)
+
+
 def sample(today=None):
     """A quote with three cards, the shape the panel builds."""
     q = quote_model.new_quote(number="Q-2026-0001", company="Piskun Cards",
@@ -148,11 +182,41 @@ def test_sums():
     q = sample()
     q["shipping"] = "12.50"
     kept = quote_model.normalise({"items": q["items"], "shipping": q["shipping"]})
-    check("shipping is kept as a number down the quote file",
-          kept["shipping"] == 12.5, kept.get("shipping"))
+    check("shipping is kept as it was typed down the quote file",
+          kept["shipping"] == "12.50", kept.get("shipping"))
+    check("and a number saved by an older version is written out as money",
+          quote_model.normalise({"items": q["items"],
+                                 "shipping": 12.5})["shipping"] == "12.50",
+          quote_model.normalise({"items": q["items"],
+                                 "shipping": 12.5})["shipping"])
     old_file = quote_model.normalise({"items": q["items"]})
     check("a quote file written before there was a shipping line reads as none",
-          old_file["shipping"] == 0, old_file.get("shipping"))
+          old_file["shipping"] == "" and
+          quote_model.totals(old_file)["shipping_text"] == "",
+          old_file.get("shipping"))
+
+    #  The box takes words as well as money: a quote whose shipping is free
+    #  has to say so on the page, and one that says "to follow" is telling the
+    #  customer something no missing row can.
+    for typed, printed, charged in (("Free", "Free", 0.0),
+                                    ("free", "free", 0.0),
+                                    ("0", "C$0.00", 0.0),
+                                    ("Included", "Included", 0.0),
+                                    ("to follow", "to follow", 0.0),
+                                    ("12.50", "C$12.50", 12.5),
+                                    ("$3", "C$3.00", 3.0)):
+        q = sample()
+        q["shipping"] = typed
+        sums = quote_model.totals(q)
+        check("%r prints as %r and charges %g" % (typed, printed, charged),
+              sums["shipping_text"] == printed and
+              sums["shipping"] == charged and
+              sums["total"] == round(9.5 + charged, 2), sums)
+    q = sample()
+    q["shipping"] = "  Free "
+    check("what is typed is tidied but never rewritten",
+          quote_model.totals(q)["shipping_text"] == "Free",
+          quote_model.totals(q)["shipping_text"])
 
     q = sample()
     quote_model.set_quantity(q, 0, 3)
@@ -775,6 +839,50 @@ def test_pdf(root):
     check("a quote with shipping still prints on one page",
           info["path"].is_file() and info["pages"] == 1, info)
 
+    #  Words are an answer too: a quote that ships free has to say so on a
+    #  row of its own, or the customer reads a page that never mentions the
+    #  parcel at all.
+    free = sample()
+    free["shipping"] = "Free"
+    free_rows = quote_pdf.total_rows(quote_model.totals(free), "C$")
+    check("a quote that ships free still prints the row, saying Free",
+          free_rows[-1] == ("Shipping", "Free"), free_rows)
+    check("and a free parcel is not added to the total",
+          quote_model.totals(free)["total"] == 9.5, quote_model.totals(free))
+    check("a quote that ships free prints",
+          quote_pdf.render(free, root / "free.pdf", dpi=110)["path"].is_file(),
+          "")
+    zero = sample()
+    zero["shipping"] = "0"
+    check("a zero prints as money, so the row is there and charges nothing",
+          quote_pdf.total_rows(quote_model.totals(zero), "C$")[-1]
+          == ("Shipping", "C$0.00"), "")
+
+    #  Nine cards are enough to fill a page: the totals have to go somewhere
+    #  they can be read. They used to be drawn into the footer strip and
+    #  painted over, so the page stopped at the shipping and the customer
+    #  never saw what the quote came to.
+    nine = sample()
+    for index in range(4, 10):
+        quote_model.add_item(nine, {
+            "id": 100 + index, "sku": "BAT-%02d" % index,
+            "name": "1989 O-Pee-Chee Batman #%d NM 7" % index,
+            "price": "4.00"})
+    nine["discount"] = {"kind": "percent", "value": 10}
+    nine["shipping"] = "12.50"
+    nine_pages = quote_pdf.build_pages(nine, dpi=110)
+    page = quote_pdf.Page(110)
+    top, low = bar_span(nine_pages[-1],
+                        quote_pdf.parse_colour(nine["look"]["color"]))
+    check("nine cards take a second page for the figures",
+          len(nine_pages) >= 2, len(nine_pages))
+    check("the TOTAL bar of a full page is drawn whole, not under the footer",
+          low - top >= page.pt(29) and low < quote_pdf.reserve_footer(page),
+          (top, low, quote_pdf.reserve_footer(page)))
+    check("and the total it carries is the quote's own",
+          quote_model.totals(nine)["total"] == 42.65,
+          quote_model.totals(nine))
+
     check("a page is A4", quote_pdf.build_pages(sample(), dpi=100)[0].size
           == (827, 1169), quote_pdf.build_pages(sample(), dpi=100)[0].size)
 
@@ -1359,13 +1467,29 @@ def test_panel(root):
               data["look"]["color"] == "#C62828"
               and data["look"]["logo"].endswith("logo.png"), data["look"])
         check("the shipping is saved with the quote",
-              data["shipping"] == 12.5, data.get("shipping"))
+              data["shipping"] == "12.50", data.get("shipping"))
         check("the total on the screen is the discounted one, plus the parcel",
               "TOTAL C$29.15" in (parts["totals"].cget("text") or ""),
               parts["totals"].cget("text"))
         check("and the summary names the shipping it added",
               "shipping C$12.50" in (parts["totals"].cget("text") or ""),
               parts["totals"].cget("text"))
+
+        #  Words in the box are an answer, not a typo: a quote that ships
+        #  free has to keep that row instead of swallowing it.
+        parts["shipping"].set("Free")
+        buttons["Save the quote"].invoke()
+        data = json.loads(saved.read_text(encoding="utf-8"))
+        check("a word in the shipping box is saved as it was typed",
+              data["shipping"] == "Free", data.get("shipping"))
+        check("and the row is still on the summary, saying Free",
+              "shipping Free" in (parts["totals"].cget("text") or ""),
+              parts["totals"].cget("text"))
+        check("while a free parcel adds nothing to the total",
+              "TOTAL C$16.65" in (parts["totals"].cget("text") or ""),
+              parts["totals"].cget("text"))
+        parts["shipping"].set("12.50")
+        buttons["Save the quote"].invoke()
         check("the sort that was chosen is remembered for the next quote",
               app.settings.get("quote_sort") == "newest",
               app.settings.get("quote_sort"))
