@@ -147,6 +147,29 @@ def shipping_amount(quote):
     return parse_money((quote or {}).get("shipping")) or 0.0
 
 
+def shipping_text(quote):
+    """What the shipping row says - empty only when nothing was typed at all.
+
+    The box takes words as well as money, because a quote that says the
+    shipping is free, or that postage follows, is telling the customer
+    something a missing row cannot: "Free" prints as Free, "0" prints as
+    C$0.00, and a number prints as the money it is. Anything that is not a
+    number is printed exactly as it was typed - it may be a promise, and this
+    has no business rewriting a promise.
+    """
+    raw = (quote or {}).get("shipping")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        text = ("%.2f" % raw) if raw else ""
+    else:
+        text = " ".join(str(raw or "").split())
+    if not text:
+        return ""
+    amount = parse_money(text)
+    if amount is None:
+        return text
+    return money(amount, (quote or {}).get("currency") or "")
+
+
 def totals(quote):
     """Everything the page prints at the bottom, worked out once."""
     items = items_of(quote)
@@ -168,7 +191,7 @@ def totals(quote):
     #  the parcel costs, and the three add up to the total on the bar.
     return {"subtotal": subtotal, "discount": discount,
             "discount_label": discount_label(quote),
-            "shipping": shipping,
+            "shipping": shipping, "shipping_text": shipping_text(quote),
             "total": round(max(0.0, subtotal - discount) + shipping, 2),
             "lines": len(items), "units": units, "unpriced": unpriced}
 
@@ -241,9 +264,14 @@ def normalise(quote):
         quote["discount"]["value"] = 0.0
     kind = str(quote["discount"].get("kind") or "").lower()
     quote["discount"]["kind"] = kind if kind in ("percent", "amount") else ""
-    #  Shipping is a number on the quote itself, not a block: a quote file
-    #  written before there was a shipping line has none, and reads as zero.
-    quote["shipping"] = shipping_amount(quote)
+    #  Shipping is one line the seller types, kept as the words they typed -
+    #  "Free" and "to follow" are answers, and a number is turned back into
+    #  money when it is printed. A quote file written before there was a
+    #  shipping line has none, and reads as nothing on the row at all.
+    raw = quote.get("shipping")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        raw = ("%.2f" % raw) if raw else ""
+    quote["shipping"] = " ".join(str(raw or "").split())
     return quote
 
 
@@ -1001,8 +1029,8 @@ def as_text(quote):
     if sums["discount"]:
         lines.append("%s  -%s" % (sums["discount_label"],
                                   money(sums["discount"], currency)))
-    if sums["shipping"]:
-        lines.append("Shipping  %s" % money(sums["shipping"], currency))
+    if sums["shipping_text"]:
+        lines.append("Shipping  %s" % sums["shipping_text"])
     lines.append("TOTAL     %s" % money(sums["total"], currency))
     if sums["unpriced"]:
         lines.append("(%d card%s on this quote has no price yet)"

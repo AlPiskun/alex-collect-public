@@ -84,7 +84,7 @@ from user_settings import (default_scan_dir, has_woo_credentials,
                            restrict_file_permissions, site_admin_url,
                            sync_site_url_to_woo_keys)
 
-VERSION = "3.57"
+VERSION = "3.58"
 
 DEFAULT_SCAN_DIR = default_scan_dir()
 APP_NAME = "Alex Collect Control Panel"
@@ -15384,8 +15384,9 @@ def build_quote(parent, app):
     ttk.Label(shipping_row, text="Shipping:").pack(side="left")
     ttk.Entry(shipping_row, textvariable=shipping_value, width=8).pack(
         side="left", padx=(4, 6))
-    ttk.Label(shipping_row, text="empty for none - charged on its own line "
-                                 "between the discount and the total",
+    ttk.Label(shipping_row, text="empty for none - a number is charged after "
+                                 "the discount; Free or any words print as "
+                                 "typed and add nothing",
               style="Dim.TLabel").pack(side="left", padx=(6, 0))
     ttk.Label(who, text="Notes printed under the total:").pack(anchor="w",
                                                                pady=(6, 0))
@@ -15475,10 +15476,11 @@ def build_quote(parent, app):
                 current["discount"]["value"] = max(0.0, float(text))
             except ValueError:
                 current["discount"]["value"] = 0.0
-        #  Shipping is money on the quote, not the batch's flat rate: what a
-        #  parcel costs to this address is not what the import defaults say.
-        charged = quote_model.parse_money(shipping_value.get())
-        current["shipping"] = round(charged, 2) if charged else 0.0
+        #  Shipping is what the seller typed for this parcel, not the batch's
+        #  flat rate - and it is kept as typed, because "Free" is an answer a
+        #  number cannot give.
+        current["shipping"] = " ".join(
+            str(shipping_value.get() or "").split())
         current.setdefault("look", {})
         current["look"].update({"company": company_var.get().strip(),
                                 "contact": read_box(contact_box),
@@ -15501,8 +15503,10 @@ def build_quote(parent, app):
             kind, ""))
         value = discount.get("value") or 0
         discount_value.set("" if not value else ("%g" % value))
-        charged = current.get("shipping") or 0
-        shipping_value.set("" if not charged else ("%.2f" % charged))
+        charged = current.get("shipping")
+        if isinstance(charged, (int, float)) and not isinstance(charged, bool):
+            charged = ("%.2f" % charged) if charged else ""
+        shipping_value.set(str(charged or ""))
         company_var.set(look_value("company"))
         write_box(contact_box, look_value("contact"))
         colour_var.set(look_value("color", DEFAULT_QUOTE_COLOR))
@@ -15543,9 +15547,8 @@ def build_quote(parent, app):
             bits.append("%s -%s" % (sums["discount_label"],
                                     quote_model.money(sums["discount"],
                                                       currency)))
-        if sums["shipping"]:
-            bits.append("shipping %s" % quote_model.money(sums["shipping"],
-                                                          currency))
+        if sums["shipping_text"]:
+            bits.append("shipping %s" % sums["shipping_text"])
         bits.append("TOTAL %s" % quote_model.money(sums["total"], currency))
         if sums["unpriced"]:
             bits.append("%d with no price yet" % sums["unpriced"])

@@ -600,9 +600,11 @@ def total_rows(sums, currency):
     if sums["discount"]:
         rows.append((sums["discount_label"],
                      "\u2212" + quote_model.money(sums["discount"], currency)))
-    if sums.get("shipping"):
-        rows.append(("Shipping", quote_model.money(sums["shipping"],
-                                                   currency)))
+    #  The row is printed whenever the seller typed anything in the box -
+    #  a number, "Free", "0" - because what the parcel costs is part of the
+    #  offer even when it costs nothing.
+    if sums.get("shipping_text"):
+        rows.append(("Shipping", sums["shipping_text"]))
     return rows
 
 
@@ -637,6 +639,30 @@ def _draw_totals(page, quote, fonts, y):
                     y + page.pt(5)), total, font=fonts["h2"],
                    fill=page.on_colour)
     return y + height
+
+
+def _tail_height(page, quote, fonts):
+    """The room the totals, the notes and the signature lines need, in pixels.
+
+    Measured instead of guessed. A quote with a discount and a shipping row
+    needs two lines more than one without, and a note under the total can run
+    to four - a fixed reserve that was a row short drew the TOTAL bar into the
+    footer strip, where the white band painted over it and the customer got a
+    page whose figures stopped at the shipping.
+    """
+    sums = quote_model.totals(quote)
+    height = page.pt(14) + page.pt(3) + page.pt(30)     # gap, bar edge, bar
+    height += page.pt(17) * len(total_rows(sums, quote.get("currency") or ""))
+    if sums["unpriced"]:
+        height += page.pt(12)
+    notes = str(quote.get("notes") or "").strip()
+    if notes:
+        height += page.pt(16)
+        lines = page.wrap(notes, fonts["body"],
+                          page.right - page.margin - page.pt(24))
+        height += page.pt(12) + len(lines) * page.pt(13)
+    height += page.pt(66)                               # ACCEPTED BY / DATE
+    return height
 
 
 def _draw_acceptance(page, quote, fonts, y):
@@ -803,7 +829,7 @@ def build_pages(quote, dpi=PRINT_DPI, images=None, links=None, counts=None):
             y += page.pt(12)
         if rows is None:
             rows = _table_rows(page, quote, fonts)
-        if rows:
+        if rows and index < len(rows):
             y = _table_header(page, y, fonts)
         #  The totals and the signature lines are only drawn after the last
         #  card, where a reader looks for them - so a page either holds its
@@ -811,7 +837,7 @@ def build_pages(quote, dpi=PRINT_DPI, images=None, links=None, counts=None):
         #  the tail waits for the page that ends the quote. Reserving the tail
         #  on every page left two inches of white under the last row.
         full = _reserve_footer(page) - page.pt(10)
-        tail = page.pt(190)
+        tail = _tail_height(page, quote, fonts)
         fits_full, cursor = 0, y
         while index + fits_full < len(rows) and \
                 cursor + rows[index + fits_full]["height"] <= full:
@@ -839,6 +865,13 @@ def build_pages(quote, dpi=PRINT_DPI, images=None, links=None, counts=None):
             links[len(pages)] = page_links
         more = index < len(rows) and placed > 0
         if not more:
+            if placed and y + tail > _reserve_footer(page):
+                #  The cards filled this page right up to the footer. The
+                #  totals and the lines a customer signs are not squeezed into
+                #  what is left - they get the next page, where the total is
+                #  the first thing under the letterhead and can be read.
+                pages.append(page.image)
+                continue
             if not rows:
                 page.draw.text((page.margin, y + page.pt(12)),
                                "No cards on this quote yet.",
