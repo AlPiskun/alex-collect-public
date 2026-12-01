@@ -2410,6 +2410,7 @@ TOOLTIPS = {
     "Choose the cards:": "What decides which unlisted cards come first - dearest, newest, oldest, cheapest, or in the order typed below; the choice is remembered",
     "Only this category:": "Leave blank to choose from the whole catalogue; type part of a category's name (hockey) to choose only from products filed under it",
     "These cards first:": "Titles, SKUs or product ids separated by commas, in the order you want them listed - used by \u201cIn the order I type\u201d, and anything not found is named on the console",
+    "Create an eBay card set...": "Choose in-stock website cards and prepare a manual eBay variation listing handoff; nothing is published or synced",
     "Find the cards to list next": "Read your website's catalogue and your eBay active listings, keep the dearest cards that are not on eBay yet and fit under your limit, and open the Quick List page for them - nothing is listed or changed",
     "Active listings eBay allows:": "How many active listings your eBay account may hold (250 on a free store); the number of cards chosen is this minus what is already listed",
     "Open the eBay listing page": "Open your eBay active-listings page in the browser, where the readings come from and where a listing is made",
@@ -6775,9 +6776,11 @@ def build_ebayfill(parent, app):
                         or EBAY_ACTIVE_URL)])).pack(side="left")
     add_tooltip(row.winfo_children()[-1], TOOLTIPS["Open the eBay listing page"])
 
-    ttk.Button(box, text="Create an eBay card set…",
-               command=lambda: ebay_card_set.open_builder(
-                   box, app, BASE, open_path)).pack(anchor="w", pady=6)
+    set_button = ttk.Button(box, text="Create an eBay card set...",
+                            command=lambda: ebay_card_set.open_builder(
+                                box, app, BASE, open_path))
+    set_button.pack(anchor="w", pady=6)
+    add_tooltip(set_button, TOOLTIPS["Create an eBay card set..."])
 
     #  -- the cards on the page, and the ones that are never offered ---------
     #  The page holds every chosen card, so the list holds every chosen card:

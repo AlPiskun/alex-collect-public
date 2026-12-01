@@ -155,6 +155,7 @@ python test-facebook-feed.py
 python test-facebook-delivery.py
 python test-ebay-quicklist.py
 python test-ebay-fill.py
+python test-ebay-card-set.py
 python test-ebay-skip.py
 python test-pipeline-output-organization.py
 python test-category-plan.py

@@ -111,6 +111,7 @@ python test-facebook-feed.py
 python test-facebook-delivery.py
 python test-ebay-quicklist.py
 python test-ebay-fill.py
+python test-ebay-card-set.py
 python test-ebay-skip.py
 python test-pipeline-output-organization.py
 python test-category-plan.py
@@ -193,7 +194,7 @@ The core program is licensed under the MIT License; see `LICENSE`. Optional plug
 
 ### Prepare an eBay card-choice listing
 
-In **Fill your eBay store**, choose **Create an eBay card set**. Search the
+In **Fill your eBay store**, choose **Create an eBay card set...**. Search the
 WooCommerce catalogue using your existing read credentials. Results include only
 products marked in stock (not backorders); click a result column heading to
 sort, then select and add cards. Edit each card choice, CAD price, and quantity.
