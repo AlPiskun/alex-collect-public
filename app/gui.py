@@ -85,7 +85,7 @@ from user_settings import (default_scan_dir, has_woo_credentials,
                            restrict_file_permissions, site_admin_url,
                            sync_site_url_to_woo_keys)
 
-VERSION = "3.58"
+VERSION = "3.59"
 
 DEFAULT_SCAN_DIR = default_scan_dir()
 APP_NAME = "Alex Collect Control Panel"
@@ -4292,6 +4292,10 @@ SETTINGS_DOCS = {
         "point at the HTML you already use; the defaults fill in the fields an "
         "AI answer does not name. Nothing is submitted to eBay from this app - "
         "the page is a copy-and-drag helper."),
+    "ebay_variations": (
+        "The eBay variations template opened alongside a card set handoff. "
+        "Change the address here, or leave it blank to disable opening it. "
+        "The supplied link edits the template; listing remains manual."),
     "facebook": (
         "The columns of the Facebook workbook. The templates accept "
         "{placeholders} filled in per card from the live feed; the description "
@@ -4777,6 +4781,19 @@ def build_cookie(parent, app):
         style="Dim.TLabel", wraplength=720, justify="left").grid(
             row=17, column=1, sticky="w", padx=3, pady=(0, 3))
 
+    group("ebay_variations", "eBay card set handoff")
+    variations_box = ttk.Frame(box)
+    variations_box.pack(fill="x", pady=(1, 4))
+    variations_box.columnconfigure(1, weight=1)
+    field_row(variations_box, 0, "Variations template URL:",
+              "ebay_variations_template_url",
+              hint="Opened when a card set handoff is created. Blank disables opening it.")
+    ttk.Label(variations_box, text=(
+        "The template opens separately from the handoff page. The supplied URL "
+        "edits your eBay template; creating and publishing a listing is manual."),
+        style="Dim.TLabel", wraplength=720, justify="left").grid(
+            row=1, column=1, sticky="w", padx=3, pady=(0, 3))
+
     group("facebook", "Facebook Marketplace export fields")
     facebook_box = ttk.Frame(box)
     facebook_box.pack(fill="x", pady=(1, 4))
@@ -4898,7 +4915,8 @@ def build_cookie(parent, app):
                     "woo_feed_refresh_url", "ebay_selling_url",
                     "ebay_template_football_url", "ebay_template_baseball_url",
                     "ebay_template_hockey_url", "ebay_template_basketball_url",
-                    "ebay_template_default_url", "ebay_image_base_url",
+                    "ebay_template_default_url", "ebay_variations_template_url",
+                    "ebay_image_base_url",
                     "facebook_selling_url", "canadianshopper_store_url",
                     "facebook_bulk_create_url")
         normalized = {}

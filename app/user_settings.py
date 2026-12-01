@@ -138,6 +138,7 @@ def load_user_settings(path: Path = SETTINGS_FILE) -> dict:
         "ebay_template_hockey_url": "https://www.ebay.ca/lstng?mode=AddItem&templateId=6683629012&radixTrackingId=e5f71b04-6dd5-4e2f-853e-37d1af3d979b",
         "ebay_template_basketball_url": "",
         "ebay_template_default_url": "https://www.ebay.ca/lstng?mode=AddItem&templateId=6683629012&radixTrackingId=e5f71b04-6dd5-4e2f-853e-37d1af3d979b",
+        "ebay_variations_template_url": "https://www.ebay.ca/lstng/template?mode=edit&templateId=6765153012",
         "ebay_image_base_url": "",
         "ebay_default_condition": "Mint",
         "ebay_default_year": "Unknown",

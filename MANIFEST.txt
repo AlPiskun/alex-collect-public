@@ -1,4 +1,4 @@
-Alex Collect 3.58 — public core package
+Alex Collect 3.59 — public core package
 
 Root:
   LICENSE                         MIT license for the core
@@ -79,6 +79,8 @@ app/:
                                    in a typed order, within one category or all
                                    of them, and the Quick List page and
                                    template pages for them
+  ebay_card_set.py                 prepare an eBay card-choice handoff with
+                                   copyable fields, photos and local drafts
   ebay_skip.py                     the cards marked to skip in the Quick Lists,
                                    kept in ebay-skips.json beside the app: a
                                    marked card is left out of this page and every

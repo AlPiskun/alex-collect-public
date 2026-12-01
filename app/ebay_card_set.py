@@ -8,7 +8,7 @@ from pathlib import Path
 
 import ebay_fill
 from sale_inputs import woo_get
-from user_settings import read_woo_credentials
+from user_settings import normalize_web_url, read_woo_credentials
 
 
 def card(product):
@@ -16,7 +16,11 @@ def card(product):
             "sku": str(product.get("sku") or ""),
             "price": str(product.get("price") or ""),
             "quantity": ebay_fill.stock_left(product),
-            "images": ebay_fill.images_of(product, 0)}
+            "images": ebay_fill.images_of(product, 0),
+            "facts": {name: ebay_fill.attribute(product, name) for name in
+                      ("Player", "Card number", "Year", "Set", "Brand",
+                       "Condition", "Grade")},
+            "product_url": str(product.get("permalink") or "")}
 
 
 def in_stock(product):
@@ -85,17 +89,76 @@ def description(text):
 <!-- End Alex Collect eBay Description -->''' % content
 
 
-def render(title, text, rows):
+def template_url(settings):
+    """A configured HTTP(S) template URL, or empty if disabled/invalid."""
+    return normalize_web_url(str((settings or {}).get("ebay_variations_template_url") or ""))
+
+
+def _snippet(label, value):
+    """A draggable/copyable plain-text value, safe inside HTML attributes."""
+    value = str(value if value is not None else "")
+    attr = html.escape(value, quote=True).replace("\n", "&#10;").replace("\r", "&#13;")
+    return ('<button type="button" class="snippet" draggable="true" data-value="%s" '
+            'title="Drag to eBay or click to copy"><b>%s</b><br>%s</button>' %
+            (attr, html.escape(label), html.escape(value) or "(blank)"))
+
+
+def render(title, text, rows, settings=None):
     validate(title, rows)
     esc = lambda value: html.escape(str(value or ""), quote=True)
-    table = []
-    for row in rows:
-        pics = ' '.join('<a href="%s">Photo %d</a>' % (esc(url), i + 1)
-                        for i, url in enumerate(row.get('images', []))
-                        if str(url).lower().startswith(('https://', 'http://')))
-        table.append('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>' %
-                     (esc(row['label']), esc(row.get('sku')), esc(row['price']), esc(row['quantity']), pics))
-    return '''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Card set handoff</title><style>body{font:16px/1.5 Arial;max-width:1000px;margin:auto;padding:20px;color:#222}table{border-collapse:collapse;width:100%%}td,th{border:1px solid #ccc;padding:8px;text-align:left}textarea{width:100%%;box-sizing:border-box} .note{background:#fff3d5;padding:14px}a{color:#176b70}</style><h1>eBay card set handoff</h1><p class="note">Nothing is published or synced. In eBay, choose a fixed-price category that supports variations, then create a Card choice for each row. Confirm the category rules, actual stock, prices, photos, shipping and returns before publishing. Photo links are for reference; upload the correct photos in eBay. eBay fees and account limits may apply.</p><h2>Listing title</h2><textarea rows="2" readonly>%s</textarea><h2>Card choices</h2><table><tr><th>Card choice</th><th>SKU</th><th>Price (CAD)</th><th>Quantity</th><th>Photos</th></tr>%s</table><h2>Description HTML</h2><p>Copy this into eBay's HTML description editor and review it. The table above is not a buyer-selectable variation; create the variations in eBay.</p><textarea rows="14" readonly>%s</textarea><p><a href="https://www.ebay.ca/sl/sell">Open eBay selling</a> · <a href="https://bulkedit.ebay.ca/manageTemplates">Manage eBay templates</a></p></html>''' % (esc(title.strip()), ''.join(table), esc(description(text)))
+    sections = []
+    for number, row in enumerate(rows, 1):
+        snippets = [_snippet(label, row.get(key)) for label, key in
+                    (("Card choice", "label"), ("SKU", "sku"),
+                     ("Price (CAD)", "price"), ("Quantity", "quantity"))]
+        facts = row.get("facts") if isinstance(row.get("facts"), dict) else {}
+        snippets += [_snippet(label, facts[label]) for label in
+                     ("Player", "Card number", "Year", "Set", "Brand", "Condition", "Grade")
+                     if facts.get(label)]
+        pictures = []
+        images = row.get("images") if isinstance(row.get("images"), list) else []
+        for index, url in enumerate(images, 1):
+            if not isinstance(url, str) or not url.lower().startswith(('https://', 'http://')):
+                continue
+            pictures.append('<div class="image"><a href="%s" target="_blank" rel="noopener">'
+                            '<img src="%s" alt="Photo %d for %s" draggable="true"></a>%s</div>' %
+                            (esc(url), esc(url), index, esc(row.get("label")),
+                             _snippet("Photo %d URL" % index, url)))
+        sections.append('<article><h2>%d. %s</h2><div class="snippets">%s</div>'
+                        '<div class="images">%s</div></article>' %
+                        (number, esc(row.get('label')), ''.join(snippets),
+                         ''.join(pictures) or '<p>No website photos available.</p>'))
+    template = template_url(settings)
+    link = ('<a class="template" href="%s" target="_blank" rel="noopener">Open variations template</a>' % esc(template)
+            if template else '<p>No variations template URL is set in User Settings.</p>')
+    desc = description(text)
+    return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Card set handoff</title>
+<style>body{font:15px/1.5 system-ui,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#172033;background:#eef2f7}article{background:white;border:1px solid #d7dfeb;border-radius:12px;padding:20px;margin:18px 0}.note{background:#fff3d5;padding:14px}.snippets,.images{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}.snippet{font:13px/1.4 monospace;text-align:left;background:#f5f8fc;border:1px solid #cdd8e6;border-radius:8px;padding:9px;cursor:grab;max-width:100%%;overflow-wrap:anywhere}.image{display:flex;flex-direction:column;max-width:280px;gap:5px}.image img{max-width:260px;max-height:190px;object-fit:contain}.template{display:inline-block;background:#e53238;color:white;padding:10px;border-radius:8px}textarea{width:100%%;box-sizing:border-box}a{color:#176b70}</style></head><body>
+<h1>eBay card set handoff</h1><p class="note">Nothing is published or synced. In eBay, choose an eligible fixed-price category and create a Card choice for each row. Confirm stock, prices, photos, shipping and returns before publishing. The template link may open the template editor, not a new listing.</p>
+<p>Click a field to copy it or drag it to an eBay field. Images can be dragged where supported; some eBay upload controls require a local file. If so, open the photo and save it to your computer, then upload it. Image URL buttons copy links, not image files.</p>%s
+<h2>Listing title</h2>%s<h2>Description HTML</h2><p>Copy into eBay's HTML description editor and review it. These cards are not buyer-selectable until you create variations in eBay.</p>%s<textarea rows="8" readonly aria-label="Description HTML">%s</textarea>
+<h2>Card choices</h2><p>The table of cards is not a buyer-selectable variation; create each variation in eBay.</p>%s
+<script>document.querySelectorAll('.snippet').forEach(function(btn){btn.addEventListener('dragstart',function(e){e.dataTransfer.setData('text/plain',btn.dataset.value||'');e.dataTransfer.effectAllowed='copy'});btn.addEventListener('click',async function(){var value=btn.dataset.value||'';try{if(!navigator.clipboard)throw Error('clipboard unavailable');await navigator.clipboard.writeText(value)}catch(_){var box=document.createElement('textarea');box.value=value;document.body.appendChild(box);box.select();document.execCommand('copy');box.remove()}var old=btn.innerHTML;btn.textContent='Copied';setTimeout(function(){btn.innerHTML=old},900)})});</script></body></html>""" % (link, _snippet("Listing title", title.strip()), _snippet("Description HTML", desc), esc(desc), ''.join(sections))
+
+
+def open_handoff(path, app, open_path):
+    """Open the saved handoff and configured template independently.
+
+    Return errors rather than losing the saved handoff if either browser fails.
+    """
+    errors = []
+    try:
+        if not open_path(path):
+            errors.append("Could not open the saved handoff page.")
+    except Exception as exc:
+        errors.append("Could not open the saved handoff page: %s" % exc)
+    url = template_url(app.settings)
+    if url:
+        try:
+            app.open_webpages([url])
+        except Exception as exc:
+            errors.append("Could not open the eBay template: %s" % exc)
+    return errors
 
 
 def open_builder(parent, app, base, open_path):
@@ -221,12 +284,19 @@ def open_builder(parent, app, base, open_path):
             status.set('Draft loaded. Recheck current website stock and prices before listing.')
         except (OSError, ValueError, TypeError) as exc: messagebox.showerror('Open draft', str(exc), parent=win)
     def export():
-        try: page = render(title.get(), text.get('1.0','end-1c'), state['rows'])
+        try: page = render(title.get(), text.get('1.0','end-1c'), state['rows'], app.settings)
         except ValueError as exc: messagebox.showerror('Check card set', str(exc), parent=win); return
         path = filedialog.asksaveasfilename(parent=win, defaultextension='.html', filetypes=[('HTML handoff','*.html')])
         if path:
-            try: Path(path).write_text(page, encoding='utf-8'); open_path(path)
-            except OSError as exc: messagebox.showerror('Export', str(exc), parent=win)
+            try:
+                Path(path).write_text(page, encoding='utf-8')
+            except OSError as exc:
+                messagebox.showerror('Export', str(exc), parent=win); return
+            errors = open_handoff(path, app, open_path)
+            if errors:
+                messagebox.showwarning('Handoff saved',
+                    'Saved to %s.\n\n%s' % (path, '\n'.join(errors)), parent=win)
+
     buttons = ttk.Frame(win); buttons.pack(anchor='w', padx=10, pady=8)
     ttk.Button(buttons, text='Save draft…', command=save).pack(side='left')
     ttk.Button(buttons, text='Open draft…', command=load).pack(side='left', padx=5)
