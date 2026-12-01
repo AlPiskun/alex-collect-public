@@ -190,3 +190,21 @@ Alex Collect is MIT-licensed. Optional donations or support are welcome, but are
 ## License
 
 The core program is licensed under the MIT License; see `LICENSE`. Optional plugins may use separate licenses and are not covered by the core license unless their own license says so.
+
+### Prepare an eBay card-choice listing
+
+In **Fill your eBay store**, choose **Create an eBay card set**. Search the
+WooCommerce catalogue using your existing read credentials, select and add
+cards, then edit each card choice, CAD price, and quantity. Unknown stock is
+left blank: check it before entering a quantity. Enter a shared listing title
+and description, then create an HTML handoff page. Copy the description HTML
+into eBay's HTML editor and manually enter the individual variations and
+photos there. The optional JSON draft can be saved and reopened locally; it is
+a snapshot, so recheck stock and prices before listing. Nothing is uploaded,
+published, or synchronized, and the draft is not an eBay listing template.
+
+The handoff itself is free and uses no eBay API. eBay supports variations only
+in eligible categories; confirm the category and seller eligibility in eBay
+before relying on this workflow. Normal eBay selling fees and account limits
+still apply. The handoff does not prevent a card from being sold elsewhere.
+Review the description and your actual shipping/return settings before posting.

@@ -66,6 +66,7 @@ import stock_compare
 import stock_write
 import doc_images
 import ebay_fill
+import ebay_card_set
 import ebay_skip
 import order_pdf
 import quote as quote_model
@@ -6773,6 +6774,10 @@ def build_ebayfill(parent, app):
                    [str(app.settings.get("ebay_selling_url")
                         or EBAY_ACTIVE_URL)])).pack(side="left")
     add_tooltip(row.winfo_children()[-1], TOOLTIPS["Open the eBay listing page"])
+
+    ttk.Button(box, text="Create an eBay card set…",
+               command=lambda: ebay_card_set.open_builder(
+                   box, app, BASE, open_path)).pack(anchor="w", pady=6)
 
     #  -- the cards on the page, and the ones that are never offered ---------
     #  The page holds every chosen card, so the list holds every chosen card:
