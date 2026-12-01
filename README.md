@@ -111,6 +111,7 @@ python test-facebook-feed.py
 python test-facebook-delivery.py
 python test-ebay-quicklist.py
 python test-ebay-fill.py
+python test-ebay-card-set.py
 python test-ebay-skip.py
 python test-pipeline-output-organization.py
 python test-category-plan.py
@@ -193,10 +194,12 @@ The core program is licensed under the MIT License; see `LICENSE`. Optional plug
 
 ### Prepare an eBay card-choice listing
 
-In **Fill your eBay store**, choose **Create an eBay card set**. Search the
-WooCommerce catalogue using your existing read credentials, select and add
-cards, then edit each card choice, CAD price, and quantity. Unknown stock is
-left blank: check it before entering a quantity. Enter a shared listing title
+In **Fill your eBay store**, choose **Create an eBay card set...**. Search the
+WooCommerce catalogue using your existing read credentials. Results include only
+products marked in stock (not backorders); click a result column heading to
+sort, then select and add cards. Edit each card choice, CAD price, and quantity.
+An in-stock product with untracked quantity is shown as unknown: check it
+before entering a quantity. Enter a shared listing title
 and description, then create an HTML handoff page. Copy the description HTML
 into eBay's HTML editor and manually enter the individual variations and
 photos there. The optional JSON draft can be saved and reopened locally; it is
