@@ -66,6 +66,7 @@ import stock_compare
 import stock_write
 import doc_images
 import ebay_fill
+import ebay_card_set
 import ebay_skip
 import order_pdf
 import quote as quote_model
@@ -84,7 +85,7 @@ from user_settings import (default_scan_dir, has_woo_credentials,
                            restrict_file_permissions, site_admin_url,
                            sync_site_url_to_woo_keys)
 
-VERSION = "3.58"
+VERSION = "3.59"
 
 DEFAULT_SCAN_DIR = default_scan_dir()
 APP_NAME = "Alex Collect Control Panel"
@@ -2409,6 +2410,7 @@ TOOLTIPS = {
     "Choose the cards:": "What decides which unlisted cards come first - dearest, newest, oldest, cheapest, or in the order typed below; the choice is remembered",
     "Only this category:": "Leave blank to choose from the whole catalogue; type part of a category's name (hockey) to choose only from products filed under it",
     "These cards first:": "Titles, SKUs or product ids separated by commas, in the order you want them listed - used by \u201cIn the order I type\u201d, and anything not found is named on the console",
+    "Create an eBay card set...": "Choose in-stock website cards and prepare a manual eBay variation listing handoff; nothing is published or synced",
     "Find the cards to list next": "Read your website's catalogue and your eBay active listings, keep the dearest cards that are not on eBay yet and fit under your limit, and open the Quick List page for them - nothing is listed or changed",
     "Active listings eBay allows:": "How many active listings your eBay account may hold (250 on a free store); the number of cards chosen is this minus what is already listed",
     "Open the eBay listing page": "Open your eBay active-listings page in the browser, where the readings come from and where a listing is made",
@@ -4290,6 +4292,10 @@ SETTINGS_DOCS = {
         "point at the HTML you already use; the defaults fill in the fields an "
         "AI answer does not name. Nothing is submitted to eBay from this app - "
         "the page is a copy-and-drag helper."),
+    "ebay_variations": (
+        "The eBay variations template opened alongside a card set handoff. "
+        "Change the address here, or leave it blank to disable opening it. "
+        "The supplied link edits the template; listing remains manual."),
     "facebook": (
         "The columns of the Facebook workbook. The templates accept "
         "{placeholders} filled in per card from the live feed; the description "
@@ -4775,6 +4781,19 @@ def build_cookie(parent, app):
         style="Dim.TLabel", wraplength=720, justify="left").grid(
             row=17, column=1, sticky="w", padx=3, pady=(0, 3))
 
+    group("ebay_variations", "eBay card set handoff")
+    variations_box = ttk.Frame(box)
+    variations_box.pack(fill="x", pady=(1, 4))
+    variations_box.columnconfigure(1, weight=1)
+    field_row(variations_box, 0, "Variations template URL:",
+              "ebay_variations_template_url",
+              hint="Opened when a card set handoff is created. Blank disables opening it.")
+    ttk.Label(variations_box, text=(
+        "The template opens separately from the handoff page. The supplied URL "
+        "edits your eBay template; creating and publishing a listing is manual."),
+        style="Dim.TLabel", wraplength=720, justify="left").grid(
+            row=1, column=1, sticky="w", padx=3, pady=(0, 3))
+
     group("facebook", "Facebook Marketplace export fields")
     facebook_box = ttk.Frame(box)
     facebook_box.pack(fill="x", pady=(1, 4))
@@ -4896,7 +4915,8 @@ def build_cookie(parent, app):
                     "woo_feed_refresh_url", "ebay_selling_url",
                     "ebay_template_football_url", "ebay_template_baseball_url",
                     "ebay_template_hockey_url", "ebay_template_basketball_url",
-                    "ebay_template_default_url", "ebay_image_base_url",
+                    "ebay_template_default_url", "ebay_variations_template_url",
+                    "ebay_image_base_url",
                     "facebook_selling_url", "canadianshopper_store_url",
                     "facebook_bulk_create_url")
         normalized = {}
@@ -6773,6 +6793,12 @@ def build_ebayfill(parent, app):
                    [str(app.settings.get("ebay_selling_url")
                         or EBAY_ACTIVE_URL)])).pack(side="left")
     add_tooltip(row.winfo_children()[-1], TOOLTIPS["Open the eBay listing page"])
+
+    set_button = ttk.Button(box, text="Create an eBay card set...",
+                            command=lambda: ebay_card_set.open_builder(
+                                box, app, BASE, open_path))
+    set_button.pack(anchor="w", pady=6)
+    add_tooltip(set_button, TOOLTIPS["Create an eBay card set..."])
 
     #  -- the cards on the page, and the ones that are never offered ---------
     #  The page holds every chosen card, so the list holds every chosen card:
