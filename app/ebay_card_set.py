@@ -19,6 +19,39 @@ def card(product):
             "images": ebay_fill.images_of(product, 0)}
 
 
+def in_stock(product):
+    """Only explicitly in-stock products; unknown unmanaged quantity is OK."""
+    quantity = ebay_fill.stock_left(product)
+    return (str(product.get("stock_status") or "").lower() == "instock"
+            and (quantity is None or quantity > 0))
+
+
+def sort_result_indices(products, column, reverse=False):
+    """Sort result indices without changing the identity of selected cards."""
+    def value(product):
+        if column == "name":
+            return ebay_fill.title_of(product).casefold() or None
+        if column == "sku":
+            return str(product.get("sku") or "").strip().casefold() or None
+        if column == "price":
+            raw = product.get("price")
+            try:
+                number = Decimal(str(raw))
+                return number if number.is_finite() else None
+            except (InvalidOperation, ValueError, TypeError):
+                return None
+        if column == "stock":
+            return ebay_fill.stock_left(product)
+        raise ValueError("Unknown result column")
+
+    known, unknown = [], []
+    for index, product in enumerate(products):
+        item = value(product)
+        (unknown if item is None else known).append((index, item))
+    known.sort(key=lambda pair: pair[1], reverse=reverse)
+    return [index for index, _ in known + unknown]
+
+
 def validate(title, rows):
     if not title.strip() or len(title.strip()) > 80:
         raise ValueError("Enter a listing title of 1–80 characters.")
@@ -77,9 +110,27 @@ def open_builder(parent, app, base, open_path):
     ttk.Label(bar, text='Website search:').pack(side='left')
     query = tk.StringVar(); ttk.Entry(bar, textvariable=query, width=35).pack(side='left', padx=5)
     status = tk.StringVar(value='Search for cards to begin.')
-    results = tk.Listbox(win, height=6, exportselection=False, selectmode='extended')
-    results.pack(fill='x', padx=10)
-    state = {'results': [], 'rows': [], 'busy': False}
+    result_frame = ttk.Frame(win); result_frame.pack(fill='x', padx=10)
+    results = ttk.Treeview(result_frame, columns=('name', 'sku', 'price', 'stock', 'check'),
+                           show='headings', height=6, selectmode='extended')
+    result_scroll = ttk.Scrollbar(result_frame, orient='vertical', command=results.yview)
+    results.configure(yscrollcommand=result_scroll.set)
+    results.pack(side='left', fill='x', expand=True); result_scroll.pack(side='right', fill='y')
+    state = {'results': [], 'rows': [], 'busy': False, 'sort_column': 'name', 'reverse': False}
+    def sort_results(column):
+        if state['sort_column'] == column:
+            state['reverse'] = not state['reverse']
+        else:
+            state['sort_column'] = column; state['reverse'] = False
+        for position, index in enumerate(sort_result_indices(state['results'], column, state['reverse'])):
+            results.move(str(index), '', position)
+        for key, label in [('name', 'Card'), ('sku', 'SKU'), ('price', 'Price CAD'), ('stock', 'Stock')]:
+            arrow = (' ▼' if state['reverse'] else ' ▲') if key == column else ''
+            results.heading(key, text=label + arrow)
+    for key, label, width in [('name', 'Card', 370), ('sku', 'SKU', 150), ('price', 'Price CAD', 90), ('stock', 'Stock', 80)]:
+        results.heading(key, text=label, command=lambda col=key: sort_results(col))
+        results.column(key, width=width)
+    results.heading('check', text='Check'); results.column('check', width=180)
     messages = queue.Queue()
 
     def search():
@@ -93,7 +144,7 @@ def open_builder(parent, app, base, open_path):
         state['busy'] = True; status.set('Searching website…')
         def work():
             try:
-                code, data = woo_get(site, '/wp-json/wc/v3/products', {'search': term, 'per_page': 100, 'status': 'publish'}, key, secret)
+                code, data = woo_get(site, '/wp-json/wc/v3/products', {'search': term, 'per_page': 100, 'status': 'publish', 'stock_status': 'instock'}, key, secret)
                 if code != 200 or not isinstance(data, list): raise ValueError('Website search failed (HTTP %s).' % code)
                 messages.put((data, None))
             except Exception as exc: messages.put((None, str(exc)))
@@ -105,11 +156,19 @@ def open_builder(parent, app, base, open_path):
                 return
             state['busy'] = False
             if error: status.set(error); return
-            state['results'] = data; results.delete(0, 'end')
-            for product in data:
+            state['results'] = [product for product in data if in_stock(product)]
+            results.delete(*results.get_children())
+            for index, product in enumerate(state['results']):
                 ok, why = ebay_fill.listable(product)
-                results.insert('end', '%s | SKU: %s | $%s | stock: %s%s' % (ebay_fill.title_of(product), product.get('sku') or '—', product.get('price') or '—', ebay_fill.stock_left(product), '' if ok else ' | CHECK: ' + why))
-            status.set('%d results (up to 100; refine search if needed).' % len(data))
+                stock = ebay_fill.stock_left(product)
+                results.insert('', 'end', iid=str(index), values=(
+                    ebay_fill.title_of(product), product.get('sku') or '—',
+                    product.get('price') or '—', stock if stock is not None else 'Unknown',
+                    '' if ok else why))
+            # Restore the current sort without toggling its direction.
+            for position, index in enumerate(sort_result_indices(state['results'], state['sort_column'], state['reverse'])):
+                results.move(str(index), '', position)
+            status.set('%d in-stock results (up to 100; refine search if needed). Click a column heading to sort.' % len(state['results']))
         win.after(150, poll)
     ttk.Button(bar, text='Search', command=search).pack(side='left')
     ttk.Label(win, textvariable=status).pack(anchor='w', padx=10)
@@ -120,8 +179,8 @@ def open_builder(parent, app, base, open_path):
         tree.delete(*tree.get_children())
         for i, row in enumerate(state['rows']): tree.insert('', 'end', iid=str(i), text=row['label'], values=(row.get('sku',''), row.get('price',''), row.get('quantity') if row.get('quantity') is not None else ''))
     def add():
-        for index in results.curselection():
-            product = state['results'][index]
+        for index in results.selection():
+            product = state['results'][int(index)]
             if any(r.get('id') == product.get('id') for r in state['rows']): continue
             state['rows'].append(card(product))
         redraw()
