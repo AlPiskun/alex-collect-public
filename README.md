@@ -1,4 +1,4 @@
-# Alex Collect 3.59
+# Alex Collect 3.60
 
 Alex Collect is a local desktop control panel for organizing a small trading-card selling workflow. It brings together the card pipeline, WooCommerce order inputs, customer quotes, a sale checklist, photo utilities, and optional plugins.
 
@@ -196,18 +196,20 @@ The core program is licensed under the MIT License; see `LICENSE`. Optional plug
 
 In **Fill your eBay store**, choose **Create an eBay card set...**. Search the
 WooCommerce catalogue using your existing read credentials. Results include only
-products marked in stock (not backorders); click a result column heading to
-sort, then select and add cards. Edit each card choice, CAD price, and quantity.
+products marked in stock (not backorders). Every search reads all catalogue
+pages and matches every search term against the card name, SKU, categories,
+tags and attribute values (not descriptions). Words can be abbreviated; numbers
+must match exactly. Results are numbered; click a column heading to sort, then
+select and add cards. Edit each card choice, CAD price, and quantity.
 An in-stock product with untracked quantity is shown as unknown: check it
-before entering a quantity. Enter a shared listing title
-and description, then create an HTML handoff page. Copy the description HTML
-into eBay's HTML editor and manually enter the individual variations and
-photos there. The optional JSON draft can be saved and reopened locally; it is
+before entering a quantity. Enter a shared listing title, then create an HTML
+handoff page. The description remains in your eBay draft or template; manually
+enter the individual variations and photos there. The optional JSON draft can be saved and reopened locally; it is
 a snapshot, so recheck stock and prices before listing. Nothing is uploaded,
 published, or synchronized, and the draft is not an eBay listing template.
 
 The handoff page provides click-to-copy and draggable fields for the title,
-description HTML, and each card's choice, SKU, price, quantity, available facts,
+and each card's choice, SKU, price, quantity, available facts,
 and photo URLs. Website photos are displayed for dragging; if eBay requires a
 file, open and save the photo locally before uploading. Creating the handoff
 also opens the configured **Variations template URL** (User Settings → eBay

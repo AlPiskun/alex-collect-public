@@ -2,6 +2,8 @@
 import html
 import json
 import queue
+import re
+import unicodedata
 import threading
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -28,6 +30,66 @@ def in_stock(product):
     quantity = ebay_fill.stock_left(product)
     return (str(product.get("stock_status") or "").lower() == "instock"
             and (quantity is None or quantity > 0))
+
+
+def _tokens(value):
+    """Match case and punctuation consistently, including accents and SKU separators."""
+    text = unicodedata.normalize('NFKD', html.unescape(str(value or '')).casefold())
+    text = ''.join(ch for ch in text if not unicodedata.combining(ch))
+    return re.findall(r'[^\W_]+', text, flags=re.UNICODE)
+
+
+def matches_search(product, query):
+    """Every term must match a title, SKU, category, tag or attribute word.
+
+    Alphabetic prefixes allow abbreviated names; numbers match whole tokens so
+    card 12 does not match card 112. Descriptions are intentionally excluded.
+    """
+    wanted = _tokens(query)
+    if not wanted:
+        return False
+    fields = [product.get('name'), product.get('sku')]
+    for key in ('categories', 'tags'):
+        fields.extend(item.get('name', '') for item in (product.get(key) or [])
+                      if isinstance(item, dict))
+    for attr in product.get('attributes') or []:
+        if isinstance(attr, dict):
+            options = attr.get('options') or []
+            fields.extend(options if isinstance(options, list) else [options])
+    words = _tokens(' '.join(str(field or '') for field in fields))
+    return all(any(word == term or (len(term) >= 3 and term.isalpha()
+                                   and word.startswith(term)) for word in words)
+               for term in wanted)
+
+
+def search_catalogue(site, key, secret, query, get=woo_get, progress=None):
+    """Read every published in-stock page; filter locally instead of Woo's broad search."""
+    found, page = [], 1
+    while True:
+        response = get(site, '/wp-json/wc/v3/products',
+                       {'per_page': 100, 'page': page, 'status': 'publish',
+                        'stock_status': 'instock'}, key, secret, with_headers=True)
+        code, data = response[:2]
+        headers = response[2] if len(response) > 2 else {}
+        if (page > 1 and code == 400 and isinstance(data, dict)
+                and data.get('code') == 'woocommerce_rest_invalid_page_number'):
+            break
+        if code != 200 or not isinstance(data, list):
+            raise ValueError('Website search failed on page %d (HTTP %s); no partial results shown.' % (page, code))
+        found.extend(p for p in data if isinstance(p, dict) and in_stock(p)
+                     and str(p.get('status') or 'publish') == 'publish'
+                     and matches_search(p, query))
+        if progress:
+            progress(page, len(found))
+        header = next((v for k, v in headers.items() if k.lower() == 'x-wp-totalpages'), None)
+        try:
+            total = int(header) if header is not None else None
+        except (TypeError, ValueError):
+            total = None
+        if (total is not None and page >= total) or (total is None and len(data) < 100):
+            break
+        page += 1
+    return found
 
 
 def sort_result_indices(products, column, reverse=False):
@@ -76,19 +138,6 @@ def validate(title, rows):
             raise ValueError("Each card needs a positive price and whole-number quantity. Check unknown stock.")
 
 
-def description(text):
-    # User text is plain text, not executable HTML.
-    content = html.escape(text.strip()).replace('\n', '<br>')
-    return '''<!-- Start Alex Collect eBay Description -->
-<div style="max-width:820px;margin:10px auto;padding:8px;border:1px solid #ddd;border-radius:8px;background:#fdfdfd;font-family:Arial,Helvetica,sans-serif;color:#222;line-height:1.5">
-<div style="padding:14px 16px;border-bottom:3px solid #cd5241;background:#fff"><img src="https://i.ebayimg.com/images/g/ZTgAAeSweTxox-gr/s-l140.webp" alt="Alex Collect Logo" style="width:64px;height:64px;border-radius:8px"><div style="font-size:18px;font-weight:700;color:#4f969b">Alex Collect</div><div>Trading Cards · Sports Cards · Specializing in 1960-70's Vintage</div><div>Trusted Canadian Seller · eBay Member since 2021</div></div>
-<div style="padding:10px;background:#f8f8f8"><a href="https://www.ebay.ca/sch/alex.collect/m.html">All Listings</a> · <a href="https://feedback.ebay.ca/fdbk/feedback_profile/alex.collect">Feedback</a> · <a href="https://www.ebay.ca/cnt/intermediatedFAQ?requested=alex.collect">Contact Seller</a> · <a href="https://www.ebay.ca/usr/alex.collect">Profile</a></div>
-<div style="padding:16px;background:#fff"><strong style="color:#4f969b">Item Description</strong><p>%s</p><p><strong>Condition:</strong> See photos for each card. <strong>Payment:</strong> Managed through eBay.</p><p>Please check the listing's shipping and return details before purchasing.</p></div>
-<div style="padding:14px 16px;background:#f8f8f8"><p><strong>Packaging:</strong> Cards are securely packed in a sleeve and top loader, protected with cardboard, and placed in a bubble mailer. Combined shipping options are available.</p><p><strong>Questions?</strong> Contact the seller through eBay.</p></div>
-<div style="padding:10px;text-align:center;color:#777">© Alex Collect | <a href="https://www.ebay.ca/usr/alex.collect">Visit My eBay Profile</a></div></div>
-<!-- End Alex Collect eBay Description -->''' % content
-
-
 def template_url(settings):
     """A configured HTTP(S) template URL, or empty if disabled/invalid."""
     return normalize_web_url(str((settings or {}).get("ebay_variations_template_url") or ""))
@@ -131,14 +180,13 @@ def render(title, text, rows, settings=None):
     template = template_url(settings)
     link = ('<a class="template" href="%s" target="_blank" rel="noopener">Open variations template</a>' % esc(template)
             if template else '<p>No variations template URL is set in User Settings.</p>')
-    desc = description(text)
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Card set handoff</title>
 <style>body{font:15px/1.5 system-ui,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#172033;background:#eef2f7}article{background:white;border:1px solid #d7dfeb;border-radius:12px;padding:20px;margin:18px 0}.note{background:#fff3d5;padding:14px}.snippets,.images{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}.snippet{font:13px/1.4 monospace;text-align:left;background:#f5f8fc;border:1px solid #cdd8e6;border-radius:8px;padding:9px;cursor:grab;max-width:100%%;overflow-wrap:anywhere}.image{display:flex;flex-direction:column;max-width:280px;gap:5px}.image img{max-width:260px;max-height:190px;object-fit:contain}.template{display:inline-block;background:#e53238;color:white;padding:10px;border-radius:8px}textarea{width:100%%;box-sizing:border-box}a{color:#176b70}</style></head><body>
 <h1>eBay card set handoff</h1><p class="note">Nothing is published or synced. In eBay, choose an eligible fixed-price category and create a Card choice for each row. Confirm stock, prices, photos, shipping and returns before publishing. The template link may open the template editor, not a new listing.</p>
 <p>Click a field to copy it or drag it to an eBay field. Images can be dragged where supported; some eBay upload controls require a local file. If so, open the photo and save it to your computer, then upload it. Image URL buttons copy links, not image files.</p>%s
-<h2>Listing title</h2>%s<h2>Description HTML</h2><p>Copy into eBay's HTML description editor and review it. These cards are not buyer-selectable until you create variations in eBay.</p>%s<textarea rows="8" readonly aria-label="Description HTML">%s</textarea>
+<h2>Listing title</h2>%s
 <h2>Card choices</h2><p>The table of cards is not a buyer-selectable variation; create each variation in eBay.</p>%s
-<script>document.querySelectorAll('.snippet').forEach(function(btn){btn.addEventListener('dragstart',function(e){e.dataTransfer.setData('text/plain',btn.dataset.value||'');e.dataTransfer.effectAllowed='copy'});btn.addEventListener('click',async function(){var value=btn.dataset.value||'';try{if(!navigator.clipboard)throw Error('clipboard unavailable');await navigator.clipboard.writeText(value)}catch(_){var box=document.createElement('textarea');box.value=value;document.body.appendChild(box);box.select();document.execCommand('copy');box.remove()}var old=btn.innerHTML;btn.textContent='Copied';setTimeout(function(){btn.innerHTML=old},900)})});</script></body></html>""" % (link, _snippet("Listing title", title.strip()), _snippet("Description HTML", desc), esc(desc), ''.join(sections))
+<script>document.querySelectorAll('.snippet').forEach(function(btn){btn.addEventListener('dragstart',function(e){e.dataTransfer.setData('text/plain',btn.dataset.value||'');e.dataTransfer.effectAllowed='copy'});btn.addEventListener('click',async function(){var value=btn.dataset.value||'';try{if(!navigator.clipboard)throw Error('clipboard unavailable');await navigator.clipboard.writeText(value)}catch(_){var box=document.createElement('textarea');box.value=value;document.body.appendChild(box);box.select();document.execCommand('copy');box.remove()}var old=btn.innerHTML;btn.textContent='Copied';setTimeout(function(){btn.innerHTML=old},900)})});</script></body></html>""" % (link, _snippet("Listing title", title.strip()), ''.join(sections))
 
 
 def open_handoff(path, app, open_path):
@@ -174,19 +222,24 @@ def open_builder(parent, app, base, open_path):
     query = tk.StringVar(); ttk.Entry(bar, textvariable=query, width=35).pack(side='left', padx=5)
     status = tk.StringVar(value='Search for cards to begin.')
     result_frame = ttk.Frame(win); result_frame.pack(fill='x', padx=10)
-    results = ttk.Treeview(result_frame, columns=('name', 'sku', 'price', 'stock', 'check'),
+    results = ttk.Treeview(result_frame, columns=('number', 'name', 'sku', 'price', 'stock', 'check'),
                            show='headings', height=6, selectmode='extended')
     result_scroll = ttk.Scrollbar(result_frame, orient='vertical', command=results.yview)
     results.configure(yscrollcommand=result_scroll.set)
     results.pack(side='left', fill='x', expand=True); result_scroll.pack(side='right', fill='y')
     state = {'results': [], 'rows': [], 'busy': False, 'sort_column': 'name', 'reverse': False}
+    results.heading('number', text='#'); results.column('number', width=45, stretch=False)
+    def arrange_results():
+        for position, index in enumerate(sort_result_indices(state['results'], state['sort_column'], state['reverse']), 1):
+            results.move(str(index), '', position - 1)
+            results.set(str(index), 'number', str(position))
+
     def sort_results(column):
         if state['sort_column'] == column:
             state['reverse'] = not state['reverse']
         else:
             state['sort_column'] = column; state['reverse'] = False
-        for position, index in enumerate(sort_result_indices(state['results'], column, state['reverse'])):
-            results.move(str(index), '', position)
+        arrange_results()
         for key, label in [('name', 'Card'), ('sku', 'SKU'), ('price', 'Price CAD'), ('stock', 'Stock')]:
             arrow = (' ▼' if state['reverse'] else ' ▲') if key == column else ''
             results.heading(key, text=label + arrow)
@@ -199,39 +252,42 @@ def open_builder(parent, app, base, open_path):
     def search():
         if state['busy']: return
         term = query.get().strip()
-        if not term:
+        if not _tokens(term):
             messagebox.showerror('Search', 'Enter a search term.', parent=win); return
         site, key, secret = read_woo_credentials(Path(base) / 'woo-keys.txt')
         if not (site and key and secret):
             messagebox.showerror('Search', 'Add WooCommerce read keys in woo-keys.txt first.', parent=win); return
-        state['busy'] = True; status.set('Searching website…')
+        state['busy'] = True; state['results'] = []
+        results.delete(*results.get_children())
+        status.set('Reading in-stock catalogue…')
         def work():
             try:
-                code, data = woo_get(site, '/wp-json/wc/v3/products', {'search': term, 'per_page': 100, 'status': 'publish', 'stock_status': 'instock'}, key, secret)
-                if code != 200 or not isinstance(data, list): raise ValueError('Website search failed (HTTP %s).' % code)
-                messages.put((data, None))
-            except Exception as exc: messages.put((None, str(exc)))
+                data = search_catalogue(site, key, secret, term,
+                                        progress=lambda page, count: messages.put(('progress', page, count)))
+                messages.put(('done', data, None))
+            except Exception as exc: messages.put(('done', None, str(exc)))
         threading.Thread(target=work, daemon=True).start()
         def poll():
-            try: data, error = messages.get_nowait()
+            try: kind, data, error = messages.get_nowait()
             except queue.Empty:
                 if win.winfo_exists(): win.after(150, poll)
                 return
+            if kind == 'progress':
+                status.set('Reading in-stock catalogue: page %s, %s matching cards…' % (data, error))
+                win.after(1, poll); return
             state['busy'] = False
             if error: status.set(error); return
-            state['results'] = [product for product in data if in_stock(product)]
+            state['results'] = data
             results.delete(*results.get_children())
             for index, product in enumerate(state['results']):
                 ok, why = ebay_fill.listable(product)
                 stock = ebay_fill.stock_left(product)
                 results.insert('', 'end', iid=str(index), values=(
-                    ebay_fill.title_of(product), product.get('sku') or '—',
+                    '', ebay_fill.title_of(product), product.get('sku') or '—',
                     product.get('price') or '—', stock if stock is not None else 'Unknown',
                     '' if ok else why))
-            # Restore the current sort without toggling its direction.
-            for position, index in enumerate(sort_result_indices(state['results'], state['sort_column'], state['reverse'])):
-                results.move(str(index), '', position)
-            status.set('%d in-stock results (up to 100; refine search if needed). Click a column heading to sort.' % len(state['results']))
+            arrange_results()
+            status.set('%d matching in-stock cards. Click a column heading to sort.' % len(data))
         win.after(150, poll)
     ttk.Button(bar, text='Search', command=search).pack(side='left')
     ttk.Label(win, textvariable=status).pack(anchor='w', padx=10)
@@ -267,12 +323,10 @@ def open_builder(parent, app, base, open_path):
     fields = ttk.Frame(win); fields.pack(fill='x', padx=10)
     ttk.Label(fields, text='Listing title (max 80):').pack(anchor='w')
     title = tk.StringVar(); ttk.Entry(fields, textvariable=title).pack(fill='x')
-    ttk.Label(fields, text='Shared description (plain text):').pack(anchor='w')
-    text = tk.Text(fields, height=4, wrap='word'); text.pack(fill='x')
     def save():
         path = filedialog.asksaveasfilename(parent=win, defaultextension='.json', filetypes=[('Card set draft','*.json')])
         if path:
-            try: Path(path).write_text(json.dumps({'title': title.get(), 'description': text.get('1.0','end-1c'), 'cards': state['rows']}, indent=2, ensure_ascii=False), encoding='utf-8')
+            try: Path(path).write_text(json.dumps({'title': title.get(), 'description': state.get('legacy_description', ''), 'cards': state['rows']}, indent=2, ensure_ascii=False), encoding='utf-8')
             except OSError as exc: messagebox.showerror('Save draft', str(exc), parent=win)
     def load():
         path = filedialog.askopenfilename(parent=win, filetypes=[('Card set draft','*.json')])
@@ -280,11 +334,11 @@ def open_builder(parent, app, base, open_path):
         try:
             data = json.loads(Path(path).read_text(encoding='utf-8'))
             if not isinstance(data, dict) or not isinstance(data.get('cards'), list) or any(not isinstance(r, dict) or 'label' not in r for r in data['cards']): raise ValueError('Invalid card set draft')
-            title.set(str(data.get('title',''))); text.delete('1.0','end'); text.insert('1.0', str(data.get('description',''))); state['rows'] = data['cards']; redraw()
+            title.set(str(data.get('title',''))); state['legacy_description'] = data.get('description', ''); state['rows'] = data['cards']; redraw()
             status.set('Draft loaded. Recheck current website stock and prices before listing.')
         except (OSError, ValueError, TypeError) as exc: messagebox.showerror('Open draft', str(exc), parent=win)
     def export():
-        try: page = render(title.get(), text.get('1.0','end-1c'), state['rows'], app.settings)
+        try: page = render(title.get(), '', state['rows'], app.settings)
         except ValueError as exc: messagebox.showerror('Check card set', str(exc), parent=win); return
         path = filedialog.asksaveasfilename(parent=win, defaultextension='.html', filetypes=[('HTML handoff','*.html')])
         if path:

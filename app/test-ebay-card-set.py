@@ -20,7 +20,8 @@ class CardSetTests(unittest.TestCase):
         self.assertNotIn('<script>alert(1)</script>', page)
         self.assertIn('https://example.com/a.jpg', page)
         self.assertIn('not a buyer-selectable variation', page)
-        self.assertIn('Alex Collect', page)
+        self.assertNotIn('Description HTML', page)
+        self.assertNotIn('alert(1)', page)
 
     def test_template_setting_and_handoff(self):
         with TemporaryDirectory() as folder:
@@ -38,7 +39,7 @@ class CardSetTests(unittest.TestCase):
             self.assertIn('Photo 1 URL', page)
             self.assertIn('navigator.clipboard.writeText', page)
             self.assertIn('dataTransfer.setData', page)
-            self.assertIn('&#10;', page)
+            self.assertNotIn('Description HTML', page)
             events = []
             app = SimpleNamespace(settings=settings,
                                   open_webpages=lambda urls: events.append(('template', urls)))
@@ -86,6 +87,44 @@ class CardSetTests(unittest.TestCase):
                         {'stock_status': 'onbackorder'}, {'stock_status': 'instock', 'stock_quantity': 0},
                         {'stock_status': 'instock', 'stock_quantity': -1}, {}):
             self.assertFalse(sets.in_stock(product))
+
+    def test_search_matches_all_terms_across_card_fields(self):
+        product = {'name': "1971-72 O-Pee-Chee Bobby Orr #12", 'sku': 'OPC-12-ORR',
+                   'attributes': [{'name': 'Team', 'options': ['Boston Bruins']}],
+                   'categories': [{'name': 'Ice Hockey'}],
+                   'description': 'Gordie Howe baseball'}
+        for query in ('bobby 12', 'O-PEE-chee bruins', '1971-72 orr', 'hock BOS', 'opc-12'):
+            self.assertTrue(sets.matches_search(product, query), query)
+        for query in ('bobby 112', 'gordie', 'orr baseball', '!!!'):
+            self.assertFalse(sets.matches_search(product, query), query)
+
+    def test_search_reads_all_pages_and_filters_locally(self):
+        calls = []
+        def get(site, path, params, key, secret, with_headers=False):
+            calls.append(dict(params))
+            if params['page'] == 1:
+                return 200, [{'id': i, 'name': 'Unrelated', 'stock_status': 'instock'} for i in range(100)], {'X-WP-TotalPages': '2'}
+            return 200, [{'id': 101, 'name': 'Bobby Orr 12', 'stock_status': 'instock'},
+                         {'id': 102, 'name': 'Bobby Orr 12', 'stock_status': 'outofstock'},
+                         {'id': 103, 'name': 'Bobby Hull 12', 'stock_status': 'instock'}], {'x-wp-totalpages': '2'}
+        result = sets.search_catalogue('site', 'key', 'secret', 'orr 12', get=get)
+        self.assertEqual([p['id'] for p in result], [101])
+        self.assertEqual([c['page'] for c in calls], [1, 2])
+        self.assertNotIn('search', calls[0])
+        self.assertEqual(calls[0]['stock_status'], 'instock')
+
+    def test_search_errors_and_missing_headers(self):
+        def failed(site, path, params, key, secret, with_headers=False):
+            if params['page'] == 1:
+                return 200, [{'name': 'Orr', 'stock_status': 'instock'}] * 100, {}
+            return 500, 'failure', {}
+        with self.assertRaisesRegex(ValueError, 'no partial results'):
+            sets.search_catalogue('site', 'key', 'secret', 'Orr', get=failed)
+        def last_page(site, path, params, key, secret, with_headers=False):
+            if params['page'] == 1:
+                return 200, [{'name': 'Orr', 'stock_status': 'instock'}] * 100, {}
+            return 400, {'code': 'woocommerce_rest_invalid_page_number'}, {}
+        self.assertEqual(len(sets.search_catalogue('site', 'key', 'secret', 'Orr', get=last_page)), 100)
 
     def test_sort_results(self):
         products = [{'name': 'Z', 'price': '2', 'sku': 'b', 'stock_quantity': 10},
