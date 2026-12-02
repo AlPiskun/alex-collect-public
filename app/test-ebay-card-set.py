@@ -136,6 +136,31 @@ class CardSetTests(unittest.TestCase):
         self.assertEqual(sets.sort_result_indices(products, 'stock'), [1, 0, 2])
         self.assertEqual(sets.sort_result_indices(products, 'sku'), [1, 0, 2])
 
+    def test_selected_rows_renumber_after_remove_and_load(self):
+        tree = Mock()
+        tree.get_children.return_value = ('old',)
+        rows = [dict(label='First', sku='A', price='1', quantity=1),
+                dict(label='Second', sku='B', price='2', quantity=2),
+                dict(label='Third', sku='C', price='3', quantity=None)]
+        sets.redraw_selected(tree, rows)
+        self.assertEqual([call.kwargs['values'][0] for call in tree.insert.call_args_list], [1, 2, 3])
+        del rows[1]
+        tree.insert.reset_mock()
+        sets.redraw_selected(tree, rows)
+        inserted = tree.insert.call_args_list
+        self.assertEqual([call.kwargs['values'][0] for call in inserted], [1, 2])
+        self.assertEqual([(call.kwargs['iid'], call.kwargs['text']) for call in inserted], [('0', 'First'), ('1', 'Third')])
+        self.assertEqual(inserted[1].kwargs['values'][-1], '')
+
+    def test_busy_indicator_starts_and_stops(self):
+        progress, button = Mock(), Mock()
+        sets.set_search_busy(progress, button, True)
+        progress.start.assert_called_once_with(12)
+        button.configure.assert_called_with(state='disabled')
+        sets.set_search_busy(progress, button, False)
+        progress.stop.assert_called_once_with()
+        button.configure.assert_called_with(state='normal')
+
     def test_unknown_stock_is_not_invented(self):
         self.assertIsNone(sets.card({'name': 'X'})['quantity'])
 

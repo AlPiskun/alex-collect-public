@@ -209,6 +209,25 @@ def open_handoff(path, app, open_path):
     return errors
 
 
+def redraw_selected(tree, rows):
+    """Number the visible rows without changing their list indices or labels."""
+    tree.delete(*tree.get_children())
+    for index, row in enumerate(rows):
+        tree.insert('', 'end', iid=str(index), text=row['label'], values=(
+            index + 1, row.get('sku', ''), row.get('price', ''),
+            row.get('quantity') if row.get('quantity') is not None else ''))
+
+
+def set_search_busy(progress, button, busy):
+    """Show activity during network reads, including between page responses."""
+    if busy:
+        button.configure(state='disabled')
+        progress.start(12)
+    else:
+        progress.stop()
+        button.configure(state='normal')
+
+
 def open_builder(parent, app, base, open_path):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox, simpledialog
@@ -259,7 +278,8 @@ def open_builder(parent, app, base, open_path):
             messagebox.showerror('Search', 'Add WooCommerce read keys in woo-keys.txt first.', parent=win); return
         state['busy'] = True; state['results'] = []
         results.delete(*results.get_children())
-        status.set('Reading in-stock catalogue…')
+        status.set('Searching all in-stock cards; this may take a while…')
+        set_search_busy(progress, search_button, True)
         def work():
             try:
                 data = search_catalogue(site, key, secret, term,
@@ -276,6 +296,7 @@ def open_builder(parent, app, base, open_path):
                 status.set('Reading in-stock catalogue: page %s, %s matching cards…' % (data, error))
                 win.after(1, poll); return
             state['busy'] = False
+            set_search_busy(progress, search_button, False)
             if error: status.set(error); return
             state['results'] = data
             results.delete(*results.get_children())
@@ -289,14 +310,16 @@ def open_builder(parent, app, base, open_path):
             arrange_results()
             status.set('%d matching in-stock cards. Click a column heading to sort.' % len(data))
         win.after(150, poll)
-    ttk.Button(bar, text='Search', command=search).pack(side='left')
-    ttk.Label(win, textvariable=status).pack(anchor='w', padx=10)
-    tree = ttk.Treeview(win, columns=('sku', 'price', 'qty'), show='tree headings', height=7, selectmode='extended')
-    tree.heading('#0', text='Card choice'); tree.heading('sku', text='SKU'); tree.heading('price', text='Price CAD'); tree.heading('qty', text='Quantity')
-    tree.column('#0', width=420); tree.column('sku', width=170); tree.column('price', width=90); tree.column('qty', width=80)
+    search_button = ttk.Button(bar, text='Search', command=search)
+    search_button.pack(side='left')
+    progress = ttk.Progressbar(win, mode='indeterminate', length=240)
+    progress.pack(anchor='w', padx=10, pady=(2, 0))
+    ttk.Label(win, textvariable=status, wraplength=850).pack(anchor='w', padx=10)
+    tree = ttk.Treeview(win, columns=('number', 'sku', 'price', 'qty'), show='tree headings', height=7, selectmode='extended')
+    tree.heading('#0', text='Card choice'); tree.heading('number', text='#'); tree.heading('sku', text='SKU'); tree.heading('price', text='Price CAD'); tree.heading('qty', text='Quantity')
+    tree.column('#0', width=420); tree.column('number', width=45, stretch=False); tree.column('sku', width=170); tree.column('price', width=90); tree.column('qty', width=80)
     def redraw():
-        tree.delete(*tree.get_children())
-        for i, row in enumerate(state['rows']): tree.insert('', 'end', iid=str(i), text=row['label'], values=(row.get('sku',''), row.get('price',''), row.get('quantity') if row.get('quantity') is not None else ''))
+        redraw_selected(tree, state['rows'])
     def add():
         for index in results.selection():
             product = state['results'][int(index)]

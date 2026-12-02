@@ -1,4 +1,4 @@
-# Alex Collect 3.60
+# Alex Collect 3.61
 
 Alex Collect is a local desktop control panel for organizing a small trading-card selling workflow. It brings together the card pipeline, WooCommerce order inputs, customer quotes, a sale checklist, photo utilities, and optional plugins.
 
@@ -200,7 +200,9 @@ products marked in stock (not backorders). Every search reads all catalogue
 pages and matches every search term against the card name, SKU, categories,
 tags and attribute values (not descriptions). Words can be abbreviated; numbers
 must match exactly. Results are numbered; click a column heading to sort, then
-select and add cards. Edit each card choice, CAD price, and quantity.
+select and add cards. A busy bar and page count show activity during the read.
+The selected card list is numbered and updates when cards are removed. Edit
+each card choice, CAD price, and quantity.
 An in-stock product with untracked quantity is shown as unknown: check it
 before entering a quantity. Enter a shared listing title, then create an HTML
 handoff page. The description remains in your eBay draft or template; manually
