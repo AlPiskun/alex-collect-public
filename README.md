@@ -1,4 +1,4 @@
-# Alex Collect 3.58
+# Alex Collect 3.60
 
 Alex Collect is a local desktop control panel for organizing a small trading-card selling workflow. It brings together the card pipeline, WooCommerce order inputs, customer quotes, a sale checklist, photo utilities, and optional plugins.
 
@@ -111,6 +111,7 @@ python test-facebook-feed.py
 python test-facebook-delivery.py
 python test-ebay-quicklist.py
 python test-ebay-fill.py
+python test-ebay-card-set.py
 python test-ebay-skip.py
 python test-pipeline-output-organization.py
 python test-category-plan.py
@@ -190,3 +191,34 @@ Alex Collect is MIT-licensed. Optional donations or support are welcome, but are
 ## License
 
 The core program is licensed under the MIT License; see `LICENSE`. Optional plugins may use separate licenses and are not covered by the core license unless their own license says so.
+
+### Prepare an eBay card-choice listing
+
+In **Fill your eBay store**, choose **Create an eBay card set...**. Search the
+WooCommerce catalogue using your existing read credentials. Results include only
+products marked in stock (not backorders). Every search reads all catalogue
+pages and matches every search term against the card name, SKU, categories,
+tags and attribute values (not descriptions). Words can be abbreviated; numbers
+must match exactly. Results are numbered; click a column heading to sort, then
+select and add cards. Edit each card choice, CAD price, and quantity.
+An in-stock product with untracked quantity is shown as unknown: check it
+before entering a quantity. Enter a shared listing title, then create an HTML
+handoff page. The description remains in your eBay draft or template; manually
+enter the individual variations and photos there. The optional JSON draft can be saved and reopened locally; it is
+a snapshot, so recheck stock and prices before listing. Nothing is uploaded,
+published, or synchronized, and the draft is not an eBay listing template.
+
+The handoff page provides click-to-copy and draggable fields for the title,
+and each card's choice, SKU, price, quantity, available facts,
+and photo URLs. Website photos are displayed for dragging; if eBay requires a
+file, open and save the photo locally before uploading. Creating the handoff
+also opens the configured **Variations template URL** (User Settings → eBay
+card set handoff), unless the setting is blank. The supplied link opens eBay's
+template editor, which is not necessarily a new listing. Review and submit
+manually; opening or editing the template does not publish a listing.
+
+The handoff itself is free and uses no eBay API. eBay supports variations only
+in eligible categories; confirm the category and seller eligibility in eBay
+before relying on this workflow. Normal eBay selling fees and account limits
+still apply. The handoff does not prevent a card from being sold elsewhere.
+Review the description and your actual shipping/return settings before posting.

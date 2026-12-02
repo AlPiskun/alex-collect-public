@@ -45,6 +45,7 @@ ORDER = [
     "test-facebook-delivery.py",
     "test-ebay-quicklist.py",
     "test-ebay-fill.py",
+    "test-ebay-card-set.py",
     "test-ebay-skip.py",
     "test-pipeline-output-organization.py",
     "test-category-plan.py",

@@ -1964,7 +1964,7 @@ def test_settings_have_their_own_sections():
               w.cget("style") == "H2.TLabel"]
     expected = ["When Alex Collect opens", "Store and AI", "Open the store pages",
                 "Custom AI commands", "Marketplace pages",
-                "eBay Quick List handoff",
+                "eBay Quick List handoff", "eBay card set handoff",
                 "Facebook Marketplace export fields",
                 "CanadianShopper CSV defaults", "Working folders",
                 "CanadianShopper connection"]
@@ -2113,11 +2113,11 @@ def test_the_page_fills_the_window():
           gui.console_lines_for(900) == 12 and
           gui.console_lines_for(1440) == 16,
           str([gui.console_lines_for(h) for h in (700, 900, 1440)]))
-    check("all ten sections are on it, in order",
+    check("all eleven sections are on it, in order",
           headings == ["When Alex Collect opens", "Store and AI",
                        "Open the store pages", "Custom AI commands",
                        "Marketplace pages", "eBay Quick List handoff",
-                       "Facebook Marketplace export fields",
+                       "eBay card set handoff", "Facebook Marketplace export fields",
                        "CanadianShopper CSV defaults", "Working folders",
                        "CanadianShopper connection"], str(headings))
     shutil.rmtree(folder, ignore_errors=True)
