@@ -558,7 +558,11 @@ def compose(site, saved, store="", change=None):
                   "for shipping%s." % (money(original, _total(original)), total,
                     " (including %s tax)" % money(saved, _tax(saved)) if _tax(saved) else ""),
                   "", "Review and pay shipping only (order #%s):" % number(saved),
-                  pay, "", "View your original order #%s:" % reference, view]
+                  pay,
+                  "If the payment page says you cannot pay, log out of a "
+                  "different store account or open the link in a private "
+                  "browser window.",
+                  "", "View your original order #%s:" % reference, view]
     else:
         if saved.get("refunds"):
             refund = sum(_refund_amount(r) for r in saved["refunds"])
@@ -567,7 +571,10 @@ def compose(site, saved, store="", change=None):
         elif pay:
             if change:
                 lines.append("Previous total: %s" % money(change.order, _total(change.order)))
-            lines += ["Review and pay the full order total of %s:" % total, pay]
+            lines += ["Review and pay the full order total of %s:" % total, pay,
+                      "If the payment page says you cannot pay, log out of a "
+                      "different store account or open the link in a private "
+                      "browser window."]
         else:
             lines += ["Order total: %s. No further payment is needed." % total]
         lines += ["", "View order #%s:" % reference, view]

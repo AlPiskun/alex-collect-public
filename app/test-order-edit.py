@@ -116,9 +116,12 @@ class ShopTest(FakeWoo):
         self.assertNotIn(old["payment_url"], mail.as_text())
         self.assertIn("order-received/77/?key=wc_order_original", mail.view_url)
         self.assertIn("WC-1042", mail.subject)
-        for text in ("Hi Dana", "pickup", "Only CAD 14.13", "CAD 1.63 tax", "Card shop"):
+        for text in ("Hi Dana", "pickup", "Only CAD 14.13", "CAD 1.63 tax", "Card shop",
+                     "log out of a different store account", "private browser window"):
             self.assertIn(text, mail.body)
-        self.assertNotIn("private", mail.as_text())
+        self.assertNotIn("ck_private", mail.as_text())
+        self.assertNotIn("cs_private", mail.as_text())
+        self.assertNotIn("consumer_secret", mail.as_text())
         self.assertNotIn("wp-admin", mail.as_text())
         self.assertNotIn("wp-json", mail.as_text())
 

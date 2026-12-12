@@ -1873,7 +1873,9 @@ ONE method: send it as a WooCommerce customer note (your store controls the
 subject and delivery), open an editable draft in your mail app, or copy it.
 To resend without editing, load the unpaid order, including the separate
 shipping order if there is one, and choose **Email current order**. Treat
-customer links as private; only share them with the buyer."""
+customer links as private; only share them with the buyer. For testing, open
+payment links while logged out or in a private browser window: a shop admin or
+another customer account may not be allowed to pay a guest order."""
 
 DOCS["ordersheet"] = """\
 Print any order on the quote's own paper - your logo, your colour and a
