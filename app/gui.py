@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 import uuid
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 
@@ -68,6 +69,7 @@ import doc_images
 import ebay_fill
 import ebay_card_set
 import ebay_skip
+import order_edit
 import order_pdf
 import quote as quote_model
 import quote_pdf
@@ -1847,6 +1849,34 @@ order once it exists: find it by its number, the customer's name, or a card's
 name.
 """
 
+DOCS["orderedit"] = """\
+Load the order by number or ID (for example #1042). Check the name, billing
+email, payment state and total. You need your store's HTTPS address and
+Read/Write WooCommerce keys in woo-keys.txt. No marketplace plugin is needed.
+
+**Pickup to shipping** replaces pickup with a delivery service. Confirm the
+address with the buyer first: a pickup location is not a shipping address.
+**Change shipping rate** takes the NEW rate before tax, not the difference.
+Use 0 for free shipping. **Product discount** takes an amount or a percentage
+off one line's current total, not off each copy or the product in your stock.
+
+**Preview changes** shows what will be saved. An unpaid order is updated
+in place. Its link is for the full new total. If the sale is already paid,
+only the extra shipping goes on a separate pending order. Its link collects
+only that charge and applicable tax. A private note on the original points
+to that order: check its payment and delivery address before shipping. The
+original paid invoice still records the checkout method. For a reduction on
+a paid sale, make the refund in WooCommerce, then press **Check refund**.
+
+Saving never sends the email. Review the final total and message, then use
+ONE method: send it as a WooCommerce customer note (your store controls the
+subject and delivery), open an editable draft in your mail app, or copy it.
+To resend without editing, load the unpaid order, including the separate
+shipping order if there is one, and choose **Email current order**. Treat
+customer links as private; only share them with the buyer. For testing, open
+payment links while logged out or in a private browser window: a shop admin or
+another customer account may not be allowed to pay a guest order."""
+
 DOCS["ordersheet"] = """\
 Print any order on the quote's own paper - your logo, your colour and a
 picture of every card - by finding it first.
@@ -2315,6 +2345,16 @@ TOOLTIPS = {
     "Use this browser": "Use the selected browser for every page Alex Collect opens",
     # -- selling to a customer -------------------------------------------
     "Build the order": "Match the pasted list to products and preview the order before writing it",
+    "Load order": "Read the WooCommerce order by its number or ID; this does not change it",
+    "Open in WooCommerce": "Open the loaded order in your store's dashboard, not the customer payment page",
+    "Use billing address": "Copy the billing name and address into the delivery fields for you to check",
+    "Preview changes...": "Review the change, total and payment plan before anything is written",
+    "Check refund": "Read the order again to verify the refund you made in WooCommerce; never issues one",
+    "Email current order": "Prepare a message for this order without changing it or creating another charge",
+    "Send via WooCommerce...": "Confirm a customer note that asks WooCommerce to email the displayed body to the billing address",
+    "Open email draft": "Open the addressed message in your default email app for you to edit and send",
+    "Copy email": "Copy the recipient, subject and message including the private customer links",
+    "Copy customer link": "Copy the private payment link, or the order link when no payment is due",
     # -- quoting ----------------------------------------------------------
     "Search the stock": "Search your website for the card and list every match, ready to add",
     "Add all the matches": "Put one of each card in the search results on the quote, skipping any already there",
@@ -3951,7 +3991,8 @@ class App(tk.Tk):
 PANEL_ORDER = ["cookie", "pipeline", "combine", "ebayfill", "stage",
                "importpanel",
                "wire", "rerun", "sold", "checklist", "woostock", "stock",
-               "editfb", "editeb", "csedit", "zerostock", "ordersheet",
+               "editfb", "editeb", "csedit", "zerostock", "orderedit",
+               "ordersheet",
                "square", "newphotos", "ordertext", "quote", "markets",
                "logs", "plugins"]
 #  Four jobs, in the order a batch goes through them: sell something, make the
@@ -3963,7 +4004,7 @@ PANEL_ORDER = ["cookie", "pipeline", "combine", "ebayfill", "stage",
 GROUPS_FULL = [("Sell to a customer", ["ordertext", "quote"]),
                ("Sell a new batch", ["pipeline", "combine", "ebayfill",
                                      "markets"]),
-               ("After a sale", ["sold", "checklist", "ordersheet"]),
+               ("After a sale", ["sold", "checklist", "orderedit", "ordersheet"]),
                #  One section per place, because comparing and editing are the
                #  same job: your website first (its products, their SKUs and,
                #  later, the words they are missing), then the shop, then the
@@ -4014,7 +4055,7 @@ def groups_for(has_cs):
     return [("Sell to a customer", ["ordertext", "quote"]),
             ("Sell a new batch", ["pipeline", "combine", "ebayfill",
                                   "markets"]),
-            ("After a sale", ["sold", "checklist", "ordersheet"]),
+            ("After a sale", ["sold", "checklist", "orderedit", "ordersheet"]),
             ("Edit stock", ["woostock", "square", "newphotos", "editfb",
                             "editeb"])]
 TITLES = {
@@ -4034,6 +4075,7 @@ TITLES = {
     "editeb": "Edit stock - eBay",
     "csedit": "Find and edit a CanadianShopper listing",
     "zerostock": "Archive CanadianShopper listings already at 0",
+    "orderedit": "Edit a WooCommerce order",
     "ordersheet": "Print an order as a PDF",
     "square": "Square up a photo (manual upload)",
     "plugins": "Plugins",
@@ -4060,6 +4102,7 @@ MENU_LABELS = {
     "editeb": "eBay",
     "csedit": "Find a CS listing",
     "zerostock": "Archive listings at 0",
+    "orderedit": "Edit an order",
     "ordersheet": "Print an order",
     "square": "Square up a photo",
     "newphotos": "Replace card photos",
@@ -4093,6 +4136,8 @@ BLURBS = {
     "csedit": "Search CanadianShopper by card name, then rename, reprice, "
               "recount, put a listing back on sale or archive it.",
     "zerostock": "Sweep: archive everything sitting at quantity 0.",
+    "orderedit": "Switch pickup to shipping, revise a rate or discount a "
+                 "product, then email the customer the appropriate link.",
     "ordersheet": "Find an order by its number, the customer's name, or a "
                   "card's name, and print it with a picture of every card.",
     "square": "Pad a photo onto a white square for a manual dashboard upload.",
@@ -14948,6 +14993,371 @@ def write_order_sheet(app, parent, quote=None, order=None, say=None,
     return target
 
 
+class OrderEditPanel:
+    """One loaded order, one confirmed change, then one reviewed message."""
+
+    def __init__(self, parent, app):
+        self.parent, self.app = parent, app
+        self.order = self.change = self.email = None
+        self.busy = self.sent = False
+        self.site = ""
+        self.term = tk.StringVar(parent, value="")
+        self.kind = tk.StringVar(parent, value=order_edit.PICKUP)
+        self.rate = tk.StringVar(parent, value="")
+        self.service = tk.StringVar(parent, value="Shipping")
+        self.discount = tk.StringVar(parent, value="")
+        self.unit = tk.StringVar(parent, value="Amount")
+        self.destination = {k: tk.StringVar(parent, value="")
+                            for k in order_edit.ADDRESS_FIELDS}
+
+        panel_header(parent, app, "orderedit")
+        lookup = ttk.LabelFrame(parent, text="1. Find the order", padding=6)
+        lookup.pack(fill="x", pady=(0, 6))
+        row = ttk.Frame(lookup)
+        row.pack(fill="x")
+        ttk.Label(row, text="Order number or ID:").pack(side="left")
+        self.entry = ttk.Entry(row, textvariable=self.term, width=16)
+        self.entry.pack(side="left", padx=(4, 6))
+        self.entry.bind("<Return>", self.load)
+        self.load_button = ttk.Button(row, text="Load order", command=self.load)
+        self.load_button.pack(side="left")
+        ttk.Button(row, text="Open the order list", command=self.open_list).pack(side="right")
+        self.dashboard = ttk.Button(row, text="Open in WooCommerce",
+                                    command=self.open_order, state="disabled")
+        self.dashboard.pack(side="right", padx=6)
+        self.summary = ttk.Label(lookup, text="", justify="left", wraplength=660)
+        self.summary.pack(anchor="w", pady=(4, 0))
+        self.status = ttk.Label(lookup, style="Dim.TLabel", wraplength=660,
+                                text="Load an order to switch pickup to shipping, "
+                                "change a rate or discount a product.")
+        self.status.pack(anchor="w")
+
+        # Only the current step is open. A successful save takes the write
+        # button away: emailing or copying a link never repeats the edit.
+        self.editor = ttk.LabelFrame(parent, text="2. Choose a change", padding=6)
+        choices = ttk.Frame(self.editor)
+        choices.pack(fill="x")
+        for kind in (order_edit.PICKUP, order_edit.RATE, order_edit.DISCOUNT):
+            ttk.Radiobutton(choices, text=kind, value=kind, variable=self.kind,
+                            command=self.choose).pack(side="left", padx=(0, 14))
+        fields = ttk.Frame(self.editor)
+        fields.pack(fill="x", pady=6)
+        self.delivery = ttk.Frame(fields)
+        row = ttk.Frame(self.delivery)
+        row.pack(fill="x")
+        ttk.Label(row, text="New rate before tax:").pack(side="left")
+        ttk.Entry(row, textvariable=self.rate, width=10).pack(side="left", padx=(4, 12))
+        self.service_row = ttk.Frame(row)
+        ttk.Label(self.service_row, text="Service:").pack(side="left")
+        ttk.Entry(self.service_row, textvariable=self.service, width=22).pack(
+            side="left", padx=4)
+        ttk.Label(self.delivery, text="Enter the whole new rate, not the difference. "
+                  "Use 0 for free shipping.", style="Dim.TLabel").pack(anchor="w")
+        row = ttk.Frame(self.delivery)
+        row.pack(fill="x", pady=(6, 2))
+        ttk.Label(row, text="Check the delivery address with the customer:").pack(side="left")
+        ttk.Button(row, text="Use billing address", command=lambda:
+                   self.fill_address(self.order["billing"] if self.order.get("billing") else {})
+                   ).pack(side="right")
+        grid = ttk.Frame(self.delivery)
+        grid.pack(fill="x")
+        labels = ("First name", "Last name", "Company", "Street", "Unit", "City",
+                  "Province/state", "Postal code", "Country (CA, US...)")
+        for i, (key, title) in enumerate(zip(order_edit.ADDRESS_FIELDS, labels)):
+            r, c = divmod(i, 3)
+            ttk.Label(grid, text=title + ":").grid(row=r, column=c * 2, sticky="w")
+            grid.columnconfigure(c * 2 + 1, weight=1)
+            ttk.Entry(grid, textvariable=self.destination[key], width=12).grid(
+                row=r, column=c * 2 + 1, sticky="ew", padx=(4, 10), pady=2)
+
+        self.products = ttk.Frame(fields)
+        ttk.Label(self.products, text="Choose the product line. The discount applies "
+                  "once to its current total before tax.").pack(anchor="w")
+        row = ttk.Frame(self.products)
+        row.pack(fill="x", pady=4)
+        self.cards = tk.Listbox(row, height=5, exportselection=False)
+        scroll = ttk.Scrollbar(row, orient="vertical", command=self.cards.yview)
+        self.cards.configure(yscrollcommand=scroll.set)
+        self.cards.pack(side="left", fill="x", expand=True)
+        scroll.pack(side="right", fill="y")
+        row = ttk.Frame(self.products)
+        row.pack(fill="x")
+        ttk.Label(row, text="Take off:").pack(side="left")
+        ttk.Entry(row, textvariable=self.discount, width=10).pack(side="left", padx=4)
+        ttk.Combobox(row, textvariable=self.unit, values=("Amount", "Percent"),
+                     state="readonly", width=10).pack(side="left")
+        row = ttk.Frame(self.editor)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Button(row, text="Preview changes...", command=self.review).pack(side="left")
+        ttk.Button(row, text="Email current order", command=self.current).pack(
+            side="left", padx=8)
+        panel_note(parent, "No charge, refund or email is sent when you save. "
+                   "Use only one email option and keep customer links private.")
+        self.refund = ttk.Button(parent, text="Check refund", command=self.check_refund)
+
+        self.message = ttk.LabelFrame(parent, text="3. Review the customer email", padding=6)
+        row = ttk.Frame(self.message)
+        row.pack(fill="both", expand=True)
+        self.text = tk.Text(row, height=13, width=50, wrap="word", state="disabled")
+        scroll = ttk.Scrollbar(row, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=scroll.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        row = ttk.Frame(self.message)
+        row.pack(fill="x", pady=(6, 0))
+        self.send_button = ttk.Button(row, text="Send via WooCommerce...", command=self.send)
+        self.send_button.pack(side="left")
+        ttk.Button(row, text="Open email draft", command=self.open_draft).pack(
+            side="left", padx=6)
+        ttk.Button(row, text="Copy email", command=self.copy).pack(side="left")
+        ttk.Button(row, text="Copy customer link", command=lambda: self.copy(True)).pack(
+            side="left", padx=6)
+        ttk.Label(self.message, style="Dim.TLabel", wraplength=660,
+                  text="WooCommerce sends the body as a customer note with its own "
+                  "subject. Use Open email draft to edit the message in your mail app.").pack(
+                      anchor="w", pady=(4, 0))
+        attach_tooltips(parent)
+
+    def open_list(self):
+        site = read_woo_credentials()[0] or self.app.settings.get("woo_site_url")
+        url = woo_orders.orders_admin_url(site)
+        if url:
+            self.app.open_webpages([url])
+        else:
+            messagebox.showinfo("No store address", "Set the WooCommerce site "
+                                "URL in User settings first.", parent=self.app)
+
+    def open_order(self):
+        if self.order:
+            self.app.open_webpages([woo_orders.order_edit_url(self.site, self.order["id"])])
+
+    def credentials(self):
+        login = read_woo_credentials()
+        if not all(login):
+            if messagebox.askyesno("WooCommerce keys needed", "Editing orders needs "
+                    "the HTTPS store address and Read/Write keys. Open woo-keys.txt?",
+                    parent=self.app):
+                open_woo_keys_file(self.app, self.app.settings.get("woo_site_url", ""))
+            return None
+        if self.order and (login[0] != self.site or self.term.get().strip() != self.loaded_term):
+            messagebox.showwarning("Load the order again", "The store or order "
+                                   "number changed. Press Load order first.", parent=self.app)
+            return None
+        return login
+
+    def run(self, progress, work, success, failure):
+        """Keep the shop off the Tk thread, and never queue two writes."""
+        if self.busy:
+            return
+        self.busy = True
+        self.entry.configure(state="disabled")
+        self.load_button.configure(state="disabled")
+        self.status.configure(text=progress)
+
+        def done(result, error):
+            self.busy = False
+            if not self.parent.winfo_exists():
+                self.app.console_line("Order operation finished after leaving "
+                                      "the panel. Check WooCommerce before retrying.", "warn")
+                return
+            self.entry.configure(state="normal")
+            self.load_button.configure(state="normal")
+            if error is not None:
+                # Don't put customer data, private links or REST errors into the log.
+                message = getattr(error, "message", "") or "The shop returned an unexpected answer."
+                self.status.configure(text=failure)
+                messagebox.showerror("Check the order", message + "\n\n" + failure,
+                                     parent=self.app)
+                return
+            success(result)
+
+        in_background(self.app, work, done)
+
+    def load(self, event=None):
+        if self.busy:
+            return
+        self.editor.pack_forget()
+        self.message.pack_forget()
+        self.refund.pack_forget()
+        self.dashboard.configure(state="disabled")
+        self.order = self.change = self.email = None
+        self.summary.configure(text="")
+        self.status.configure(text="Enter an order number and press Load order.")
+        term = self.term.get().strip()
+        if not term:
+            return
+        login = self.credentials()
+        if not login:
+            return
+        self.site, self.loaded_term = login[0], term
+        self.run("Reading the order...", lambda: order_edit.load(*login, term),
+                 self.loaded, "Order not loaded. Check the number and try again.")
+
+    def loaded(self, order):
+        self.order = order
+        self.dashboard.configure(state="normal")
+        self.summary.configure(text=order_edit.describe(order))
+        self.status.configure(text="Check the customer and order number before continuing.")
+        self.kind.set(order_edit.PICKUP if order_edit.is_pickup(order) else order_edit.RATE)
+        self.rate.set("")
+        self.service.set("Shipping")
+        self.fill_address(order.get("shipping"))
+        self.discount.set("")
+        self.unit.set("Amount")
+        self.cards.delete(0, "end")
+        for i, line in enumerate(order.get("line_items") or [], 1):
+            self.cards.insert("end", "%d.  %s %s  |  x%s  |  %s" % (
+                i, order["currency"], line.get("total", "?"),
+                line.get("quantity", 1), line.get("name") or "(unnamed)"))
+        if len(order.get("line_items") or []) == 1:
+            self.cards.selection_set(0)
+        self.editor.pack(fill="x")
+        self.choose()
+
+    def fill_address(self, fields):
+        for key, text in order_edit.address(fields).items():
+            self.destination[key].set(text)
+
+    def choose(self):
+        self.products.pack_forget()
+        self.delivery.pack_forget()
+        self.service_row.pack_forget()
+        if self.kind.get() == order_edit.DISCOUNT:
+            self.products.pack(fill="x")
+        else:
+            self.delivery.pack(fill="x")
+            if self.kind.get() == order_edit.PICKUP:
+                self.service_row.pack(side="left")
+
+    def review(self):
+        if self.busy or not self.order or self.change or self.email:
+            return
+        login = self.credentials()
+        if not login:
+            return
+        picked = self.cards.curselection()
+        rows = self.order.get("line_items") or []
+        line = rows[picked[0]] if picked and picked[0] < len(rows) else {}
+        value = self.discount if self.kind.get() == order_edit.DISCOUNT else self.rate
+        try:
+            change = order_edit.plan(
+                self.order, self.kind.get(), value.get(), service=self.service.get(),
+                shipping={k: var.get() for k, var in self.destination.items()},
+                line_id=line.get("id"), percent=self.unit.get() == "Percent")
+        except woo_orders.OrderError as exc:
+            messagebox.showwarning("Check the change", exc.message, parent=self.app)
+            return
+        refund = change.mode == "refund"
+        if not confirm_long_text(self.parent, self.app, "Review order #%s" %
+                order_edit.number(self.order), change.preview(self.site),
+                "Open in WooCommerce" if refund else "Save changes"):
+            self.status.configure(text="Cancelled. Nothing changed or emailed.")
+            return
+        self.editor.pack_forget()
+        self.change = change
+        if refund:
+            self.open_order()
+            self.refund.pack(anchor="w")
+            self.status.configure(text="Issue the refund in WooCommerce, then "
+                                  "press Check refund to prepare the email.\n" + change.description)
+            return
+        self.run("Checking and saving the order...", lambda: order_edit.save(*login, change),
+                 self.prepare, "No email sent. Check WooCommerce before retrying "
+                 "in case a change already went through.")
+
+    def check_refund(self):
+        if self.busy or not self.change or self.email:
+            return
+        login = self.credentials()
+        if login:
+            self.run("Looking for the refund...",
+                     lambda: order_edit.check_refund(*login, self.change),
+                     self.prepare, "No email sent. Check the refund in WooCommerce.")
+
+    def current(self):
+        if self.busy or not self.order or self.change or self.email:
+            return
+        login = self.credentials()
+        if login:
+            self.run("Checking the current order...",
+                     lambda: order_edit.refresh(*login, self.order), self.prepare,
+                     "Load the order again. Nothing was changed or emailed.")
+
+    def prepare(self, saved):
+        self.editor.pack_forget()
+        self.refund.pack_forget()
+        self.order = saved
+        self.summary.configure(text=order_edit.describe(saved))
+        store = self.app.settings.get("store_name") or self.app.settings.get("quote_company")
+        note = "Order #%s" % order_edit.number(saved)
+        if self.change and self.change.mode == "balance":
+            note = "Shipping order #%s for paid order #%s" % (
+                order_edit.number(saved), order_edit.number(self.change.order))
+        if self.change:
+            self.app.console_line("%s confirmed on the website." % note, "ok")
+        try:
+            self.email = order_edit.compose(self.site, saved, store, self.change)
+        except woo_orders.OrderError as exc:
+            self.status.configure(text="%s confirmed. No email prepared." % note)
+            messagebox.showwarning("Check the customer link", note + "\n" + exc.message,
+                                   parent=self.app)
+            return
+        self.status.configure(text="%s. Check the final total and message. No email sent." % note)
+        self.sent = False
+        self.send_button.configure(state="normal")
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", self.email.as_text())
+        self.text.configure(state="disabled")
+        self.message.pack(fill="both", expand=True)
+
+    def copy(self, link=False):
+        if not self.email or self.busy:
+            return
+        text = (self.email.payment_url or self.email.view_url) if link else self.email.as_text()
+        ok = to_clipboard(self.app, text)
+        self.status.configure(text=("Private link copied." if link else "Email copied.")
+                              if ok else "Could not copy. Select the message above instead.")
+
+    def open_draft(self):
+        if not self.email or self.busy:
+            return
+        try:
+            opened = webbrowser.open(self.email.mailto())
+        except Exception:
+            opened = False
+        self.status.configure(text="Review and send in your mail app. If no draft "
+                              "opens, use Copy email." if opened else
+                              "No email app opened. Use Copy email instead.")
+
+    def send(self):
+        if not self.email or self.busy or self.sent:
+            return
+        login = self.credentials()
+        if not login:
+            return
+        question = ("Ask WooCommerce to email this message to %s now?\n\n"
+                    "The body above will be saved as a customer-visible note "
+                    "on order #%s. WooCommerce uses its own subject. Check that "
+                    "Customer note emails are enabled in your store first."
+                    % (self.email.recipient, order_edit.number(self.order)))
+        if not messagebox.askyesno("Send via WooCommerce?", question, parent=self.app):
+            return
+        self.sent = True   # An unconfirmed response may still have sent the note.
+        self.send_button.configure(state="disabled")
+
+        def accepted(_result):
+            self.status.configure(text="WooCommerce accepted the customer note. "
+                                  "Delivery depends on your store's mail settings.")
+        self.run("Checking the order and requesting the email...",
+                 lambda: order_edit.notify(*login, self.email), accepted,
+                 "Email not confirmed. Check the order notes before resending.")
+
+
+def build_orderedit(parent, app):
+    return OrderEditPanel(parent, app)
+
+
 def build_ordersheet(parent, app):
     """Find an order - by number, customer, or card - and print its sheet.
 
@@ -18292,6 +18702,7 @@ PANEL_BUILDERS = {
     "editeb": lambda parent, app: build_stock(parent, app, "ebay"),
     "csedit": build_csledit,
     "zerostock": build_zerostock,
+    "orderedit": build_orderedit,
     "ordersheet": build_ordersheet,
     "square": build_square,
     "newphotos": build_newphotos,
