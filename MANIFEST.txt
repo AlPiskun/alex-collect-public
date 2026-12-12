@@ -50,6 +50,9 @@ app/:
                                    a product is only this card if year,
                                    number, name and printing agree
   woo_orders.py                   turn a pasted card list into an order
+  order_edit.py                   safely revise an existing order, add a linked
+                                   shipping-only payment for a paid sale, and
+                                   prepare customer messages with order links
   quote.py                        price a batch for a customer: the cards, the
                                    customer, the discount, the sums, the saved
                                    file, and the order it becomes
