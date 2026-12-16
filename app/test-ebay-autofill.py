@@ -469,11 +469,15 @@ class LaunchTests(unittest.TestCase):
     """Starting (or reusing) a browser this program can type into."""
 
     def test_launch_args_carry_the_profile_port_and_page(self):
-        args = af.launch_args("/opt/chrome/chrome", Path("/app/ebay-browser"),
+        #  A relative folder, spelled the same way on every platform: a
+        #  POSIX-style absolute path reads as "\app\..." on Windows, and
+        #  the assertion would fail for the separator alone.
+        profile = Path("app") / "ebay-browser"
+        args = af.launch_args("/opt/chrome/chrome", profile,
                               9333, "https://www.ebay.ca/lstng/template?x=1")
         self.assertEqual(args[0], "/opt/chrome/chrome")
         self.assertIn("--remote-debugging-port=9333", args)
-        self.assertIn("--user-data-dir=/app/ebay-browser", args)
+        self.assertIn("--user-data-dir=%s" % profile, args)
         self.assertIn("--no-first-run", args)
         self.assertEqual(args[-1], "https://www.ebay.ca/lstng/template?x=1")
 
