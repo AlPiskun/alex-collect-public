@@ -621,6 +621,20 @@ class FakeFillTests(unittest.TestCase):
         self.assertIn("Card choice 1 of 3", text)         # the progress lines
         self.assertIn("report saved:", text)
 
+    def test_the_variations_step_says_how_the_editor_was_opened(self):
+        responses = {"ready": {"ready": True}, "inVariations": [False, True],
+                     "setAttributeName": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True},
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertTrue(report["ok"], report)
+        step = report["steps"][2]
+        self.assertEqual(step["name"], "variations")
+        self.assertIn("clicked", step["detail"])
+        self.assertTrue(any(name == "openVariations"
+                            for name, *_rest in session.calls))
+
     def test_the_summary_of_a_failed_run_points_at_the_trace(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
                      "setAttributeName": {"ok": True},
@@ -1069,8 +1083,25 @@ function assert(condition, what) {
   assert(ac.inVariations(), "the dialog counts as the variations editor");
   assert(document.getElementById("editor").hidden === false, "the dialog is open");
 
+  //  An attribute the template already has: no name field is shown, and
+  //  the values already listed under it are what says this editor is
+  //  usable as it stands.
+  const nameField = document.getElementById("attrName");
+  const listed = document.createElement("li");
+  listed.textContent = "Card One";
+  document.getElementById("chips").appendChild(listed);
+  nameField.hidden = true;
+  result = ac.setAttributeName("Card choice");
+  assert(result.ok && result.existing,
+         "the attribute already in the template is used as it is: " + JSON.stringify(result));
+  listed.remove();
+  result = ac.setAttributeName("Card choice");
+  assert(!result.ok, "no name field and nothing listed: stop, do not guess");
+  nameField.hidden = false;
+
   result = ac.setAttributeName("Card choice");
   assert(result.ok, "the variation was named: " + JSON.stringify(result));
+  assert(!result.existing, "the name field is used when there is one");
   assert(document.getElementById("attrName").value === "Card choice",
          "the name field holds Card choice");
 

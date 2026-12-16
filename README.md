@@ -228,8 +228,9 @@ browser window of its own - Chrome, Edge or Brave, found the way the rest of
 the app finds a browser, started with its own profile folder under the app
 folder (`ebay-browser-profile/`) so the eBay sign-in made there is still
 there next time and the seller's normal browser is never touched - and types
-the card set into **Edit variations**: the variation named *Card choice*,
-one value per card, then SKU, price and quantity on every row, and up to two
+the card set into **Edit variations**: the variation named *Card choice* -
+or the attribute the template already has, when it has one - one value per
+card, then SKU, price and quantity on every row, and up to two
 photos per card downloaded and attached to that card's own row. Controls
 are found by what they say rather than by class names, and every click
 passes one rule: the control's words must allow it (edit, add, continue,

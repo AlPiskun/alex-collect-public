@@ -232,7 +232,8 @@ def plan(rows, attribute=ATTRIBUTE, photos=True):
     steps = [
         {"name": "open", "detail": "open the template in a browser window Alex Collect can type into"},
         {"name": "variations", "detail": "open Edit variations"},
-        {"name": "attribute", "detail": "name the variation %r" % attribute},
+        {"name": "attribute", "detail": "name the variation %r (or keep the "
+                                        "attribute the template already has)" % attribute},
         {"name": "values", "detail": "enter %d card choice%s (one value each)" % (len(rows), many)},
         {"name": "grid", "detail": "open the variation combinations"},
         {"name": "fields", "detail": "fill SKU, price and quantity on each of %d rows (%d fields)"
@@ -273,6 +274,11 @@ def summary(report):
                         counts.get("fields", 0), counts.get("fields_wanted", 0),
                         counts.get("photos", 0),
                         "s" if counts.get("photos", 0) != 1 else ""))
+        if any(step.get("name") == "attribute" and
+               step.get("detail") == "the attribute already in the template"
+               for step in report.get("steps") or []):
+            lines.append("The template already had a variation attribute - "
+                         "it was used as it was.")
     manual = list(report.get("manual") or [])
     omitted = int(report.get("manual_omitted") or 0)
     if manual:
@@ -1072,7 +1078,16 @@ SCRIPT = r"""
   function currentDialog() {
     var dialogs = all('[role="dialog"], [role="alertdialog"], .modal, [class*="modal"]')
       .filter(visible);
-    return dialogs.length ? dialogs[dialogs.length - 1] : null;
+    //  A backdrop, a tip or a bare wrapper matches the selector above too.
+    //  The editor is the dialog that has fields in it and says what it is
+    //  for: treating anything else as the editor is how a run ends up
+    //  reading the listing form while believing the dialog is open.
+    for (var i = dialogs.length - 1; i >= 0; i--) {
+      if (!textInputs(dialogs[i]).length) continue;
+      if (/variation|attribute|value|option|choice|bulk|apply|add/i
+          .test(squash(dialogs[i].textContent || ""))) return dialogs[i];
+    }
+    return null;
   }
   //  The Edit variations dialog opens *after* the click that asked for it, so
   //  the scope is looked for again whenever a step needs it - by then the
@@ -1206,7 +1221,16 @@ SCRIPT = r"""
     //  have nothing to do with variations, and the run would start typing
     //  into them.
     if (ensureScope()) return true;
-    return !!patternedValueInput(document);
+    var box = patternedValueInput(document);
+    if (box) {
+      //  The box's own container is the dialog, when the dialog itself was
+      //  not recognised by its wording: the scope has to be right for every
+      //  step after this, or they search the listing form instead of the
+      //  editor the box belongs to.
+      state.scope = containerOf(box) || state.scope;
+      return true;
+    }
+    return false;
   }
   function setAttributeName(name) {
     name = squash(name);
@@ -1240,7 +1264,21 @@ SCRIPT = r"""
         }
       }
     }
-    return { ok: false, reason: "no variation name field found" };
+    //  An attribute the template already has is named already: there is no
+    //  field to type a name into, and the values already listed under it
+    //  are the tell that this editor is usable as it stands. Only inside a
+    //  dialog - on the whole page this would be the wrong conclusion.
+    if (state.scope) {
+      var listed = scopeEl().querySelector(
+        "li, tbody tr, [role='option'], [role='listitem']");
+      if (listed && findValueInput()) {
+        return { ok: true, strategy: "the attribute already in the template",
+                 existing: true };
+      }
+    }
+    return { ok: false, reason: "no variation name field found (" +
+             (state.scope ? "in the dialog" : "on the page") + "; " +
+             textInputs(scope).length + " text fields visible)" };
   }
   async function addValue(value) {
     value = squash(value);
@@ -1438,6 +1476,7 @@ SCRIPT = r"""
       });
     }
     out.dialogs = all('[role="dialog"], .modal').length;
+    out.dialogs_visible = all('[role="dialog"], .modal').filter(visible).length;
     return out;
   }
 
@@ -1632,6 +1671,8 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         ensure()
 
         opened = False
+        entered = ""
+        clicks = 0
         for attempt in range(OPEN_TRIES):
             try:
                 if ac("inVariations", timeout=15.0):
@@ -1651,10 +1692,27 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     ensure()
                 except Exception:
                     pass
-            #  A click that worked gets a moment before anything is clicked
-            #  again: a dialog that is on its way in must not be toggled shut
-            #  by the next attempt.
-            sleep(OPEN_INTERVAL if not clicked.get("ok") else 0.4)
+            if clicked.get("ok"):
+                clicks += 1
+                entered = "clicked %s" % (clicked.get("clicked")
+                                          or "Edit variations")
+                #  The dialog opens *after* the click: poll for it before
+                #  anything is pressed again - a second click on a dialog
+                #  that is on its way in would toggle it shut, and a dialog
+                #  that never comes must not be clicked at forty times over.
+                for _poll in range(8):
+                    sleep(0.3)
+                    try:
+                        if ac("inVariations", timeout=15.0):
+                            opened = True
+                            break
+                    except Exception:
+                        pass
+                if opened:
+                    break
+                if clicks >= 5:
+                    break
+            sleep(OPEN_INTERVAL)
         if not opened:
             try:
                 opened = bool(ac("inVariations", timeout=15.0))
@@ -1663,7 +1721,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         if not opened:
             raise CDPError("Edit variations could not be found on the page - "
                            "open it by hand and run Fill again")
-        _step(report, "variations", True, "", say)
+        _step(report, "variations", True, entered or "already open", say)
 
         answer = ac("setAttributeName", attribute, timeout=30.0) or {}
         if not answer.get("ok"):
