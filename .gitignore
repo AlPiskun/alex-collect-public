@@ -34,6 +34,7 @@ app/ebay-browser-profile/
 app/ebay-autofill-photos/
 app/ebay-autofill-state.json
 app/ebay-autofill-report.json
+app/ebay-autofill.log
 
 # The whole output of a failing check, kept for a bug report
 check-failures/

@@ -242,7 +242,9 @@ entered and what it could not, leaves a **left for you** list (a cell the
 page would not open, a photo with nowhere to go), and saves the same report
 as `ebay-autofill-report.json` beside the app - with a snapshot of the
 controls the page showed when a step fails, which is what the next fix is
-written from. The downloaded photos are kept in `ebay-autofill-photos/`
+written from. Every run also appends its full trace - every browser call,
+in order, and what the page answered - to `ebay-autofill.log` beside the
+app, so a run that changed nothing can be read instead of guessed at. The downloaded photos are kept in `ebay-autofill-photos/`
 beside the app, so one that could not be attached is still on disk to
 upload by hand. A step that fails says what to do by hand rather than
 carrying on: if the variation cannot be named, nothing is typed after it,

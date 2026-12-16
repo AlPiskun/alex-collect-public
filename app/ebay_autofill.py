@@ -43,6 +43,7 @@ import socket
 import struct
 import subprocess
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +68,11 @@ STATE_FILE = "ebay-autofill-state.json"
 
 #: The last run's report, kept beside the app: what was typed, what was not.
 REPORT_FILE = "ebay-autofill-report.json"
+
+#: The last run's trace, beside the app: every browser call, in order. The
+#: report says what was typed; this says what the page answered on the way,
+#: which is what a run that changed nothing is diagnosed from.
+LOG_FILE = "ebay-autofill.log"
 
 #: The profile folder of the driven browser. Separate from the seller's own
 #: profile so the two never fight over a lock, and so the eBay sign-in
@@ -130,6 +136,47 @@ class CDPError(Exception):
 def squash(value):
     """One line of text, whatever whitespace the page gave it."""
     return re.sub(r"\s+", " ", str(value if value is not None else "")).strip()
+
+
+def _brief(value, limit=700):
+    """One line for the trace: whatever it was, collapsed and cut to size."""
+    text = squash(value)
+    if len(text) <= limit:
+        return text
+    return "%s… (%d more characters)" % (text[:limit], len(text) - limit)
+
+
+class Tracer:
+    """The run's trace, appended to ``ebay-autofill.log`` beside the app.
+
+    The report answers "what was typed"; this answers "what did the page
+    actually say" - every call, every answer, every progress line - which
+    is the file a run that changed nothing is diagnosed from. A log that
+    cannot be written must never stop a fill, so every write swallows its
+    own failure and stops trying once the file is gone.
+    """
+
+    def __init__(self, base, head=""):
+        self.path = None
+        try:
+            target = Path(base) / LOG_FILE
+            with target.open("a", encoding="utf-8") as handle:
+                handle.write("\n=== fill %s ===\n%s\n"
+                             % (time.strftime("%Y-%m-%d %H:%M:%S"), squash(head)))
+            self.path = target
+        except OSError:
+            self.path = None
+
+    def write(self, text):
+        """One timestamped line; never raises, never blocks the run."""
+        if self.path is None:
+            return
+        try:
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write("%s %s\n"
+                             % (time.strftime("%H:%M:%S"), _brief(text, 2000)))
+        except OSError:
+            self.path = None
 
 
 def click_allowed(text):
@@ -236,6 +283,9 @@ def summary(report):
             lines.append("  - ... and %d more, in %s" % (omitted, REPORT_FILE))
     lines.append("")
     lines.append("Nothing was published.")
+    if not report.get("ok") and report.get("log"):
+        lines.append("")
+        lines.append("Full trace: %s" % report["log"])
     return "\n".join(lines)
 
 
@@ -1445,7 +1495,7 @@ def new_report(settings=None):
             "counts": {"values": 0, "values_skipped": 0, "values_failed": 0,
                        "fields": 0, "fields_wanted": 0, "fields_failed": 0,
                        "photos": 0, "photos_failed": 0},
-            "snapshot": None}
+            "snapshot": None, "log": ""}
 
 
 def _step(report, name, ok, detail="", progress=None):
@@ -1484,18 +1534,55 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
     left for a person. The browser window stays open at the end, because the
     listing is the seller's to look at.
     """
-    say = progress or (lambda _message: None)
     rows = list(rows or [])
     report = new_report(settings)
     report["counts"]["fields_wanted"] = len(rows) * 3
+    trace = Tracer(base, head="template=%s rows=%d attribute=%r photos=%s"
+                   % (report["template"] or "(not set)", len(rows), attribute,
+                      "on" if photos else "off"))
+    report["log"] = str(trace.path) if trace.path else ""
+
+    def say(message):
+        #  The status bar keeps only the line it is on; the trace keeps all
+        #  of them, in order, with the calls that produced them.
+        trace.write(message)
+        if progress:
+            try:
+                progress(message)
+            except Exception:
+                pass
+
     session_error = None
     try:
         check_rows(rows)
     except ValueError as exc:
         report["error"] = str(exc)
         _step(report, "check", False, str(exc), say)
+        trace.write("error: %s" % report["error"])
         _save_report(report, base)
+        trace.write("report saved: %s" % (Path(base) / REPORT_FILE))
         return report
+
+    def ac(name, *args, **kwargs):
+        """Ask the page, and put both the question and the answer in the trace."""
+        extra = {key: value for key, value in kwargs.items() if key != "timeout"}
+        trace.write("→ %s %s%s" % (name, _brief(args),
+                                   (" " + _brief(extra)) if extra else ""))
+        try:
+            out = session.ac(name, *args, **kwargs)
+        except Exception as exc:
+            trace.write("✗ %s: %s" % (name, squash(exc)))
+            raise
+        trace.write("← %s" % _brief(out))
+        return out
+
+    def ensure():
+        trace.write("→ install the page script")
+        try:
+            session.ensure_script()
+        except Exception as exc:
+            trace.write("✗ install: %s" % squash(exc))
+            raise
 
     try:
         if session is None:
@@ -1516,8 +1603,8 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             #  still loading replaces the context it was given, and the
             #  first real navigation would take ``__ac`` with it.
             try:
-                session.ensure_script()
-                ready = session.ac("ready", timeout=15.0)
+                ensure()
+                ready = ac("ready", timeout=15.0)
                 last_problem, repeats = "", 0
             except Exception as exc:
                 ready = None
@@ -1542,12 +1629,12 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
 
         #  One more installation before the page is touched: a redirect
         #  after the load event would have taken the script with it.
-        session.ensure_script()
+        ensure()
 
         opened = False
         for attempt in range(OPEN_TRIES):
             try:
-                if session.ac("inVariations", timeout=15.0):
+                if ac("inVariations", timeout=15.0):
                     opened = True
                     break
             except Exception:
@@ -1556,12 +1643,12 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                 say("Looking for Edit variations on the page…")
             clicked = {}
             try:
-                clicked = session.ac("openVariations", timeout=15.0) or {}
+                clicked = ac("openVariations", timeout=15.0) or {}
             except Exception:
                 #  The page may have navigated and taken the script with it:
                 #  put it back and let the next attempt ask again.
                 try:
-                    session.ensure_script()
+                    ensure()
                 except Exception:
                     pass
             #  A click that worked gets a moment before anything is clicked
@@ -1570,7 +1657,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             sleep(OPEN_INTERVAL if not clicked.get("ok") else 0.4)
         if not opened:
             try:
-                opened = bool(session.ac("inVariations", timeout=15.0))
+                opened = bool(ac("inVariations", timeout=15.0))
             except Exception:
                 opened = False
         if not opened:
@@ -1578,7 +1665,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                            "open it by hand and run Fill again")
         _step(report, "variations", True, "", say)
 
-        answer = session.ac("setAttributeName", attribute, timeout=30.0) or {}
+        answer = ac("setAttributeName", attribute, timeout=30.0) or {}
         if not answer.get("ok"):
             raise CDPError("the variation could not be named (%s). Name it %r in "
                            "the dialog yourself, then run Fill again - the card "
@@ -1590,7 +1677,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             label = squash(row.get("label"))
             say("Card choice %d of %d: %s" % (number, len(rows), label))
             try:
-                answer = session.ac("addValue", label, timeout=60.0) or {}
+                answer = ac("addValue", label, timeout=60.0) or {}
             except Exception as exc:
                 answer = {"ok": False, "reason": squash(exc)}
             if answer.get("ok"):
@@ -1612,7 +1699,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                            "dialog on screen and run Fill again")
 
         sample = squash(rows[0].get("label"))
-        answer = session.ac("toGrid", sample, timeout=30.0) or {}
+        answer = ac("toGrid", sample, timeout=30.0) or {}
         if not answer.get("ok"):
             raise CDPError("the variation combinations did not open (%s)"
                            % (answer.get("reason") or "no control found"))
@@ -1625,7 +1712,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         grid_ready = False
         for _attempt in range(10):
             try:
-                if session.ac("gridReady", sample, timeout=15.0):
+                if ac("gridReady", sample, timeout=15.0):
                     grid_ready = True
                     break
             except Exception:
@@ -1645,7 +1732,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     _manual(report, "%s: no %s to enter" % (label, field))
                     continue
                 try:
-                    answer = session.ac("setCell", label, field, value, timeout=60.0) or {}
+                    answer = ac("setCell", label, field, value, timeout=60.0) or {}
                 except Exception as exc:
                     answer = {"ok": False, "reason": squash(exc)}
                 if answer.get("ok"):
@@ -1671,27 +1758,33 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     say("Photos for %s" % label)
                     attached = False
                     try:
-                        selector = session.ac("fileInput", label, timeout=20.0)
+                        selector = ac("fileInput", label, timeout=20.0)
                         if selector:
                             session.set_files(selector=selector, files=paths)
+                            trace.write("photos handed to the file input: %s"
+                                        % _brief(paths))
                             attached = True
                     except Exception:
                         attached = False
                     if not attached:
                         try:
-                            button = session.ac("photoButton", label, timeout=20.0)
+                            button = ac("photoButton", label, timeout=20.0)
                         except Exception:
                             button = ""
                         if button:
+                            trace.write("answer the file chooser for %s" % label)
                             session.chooser(True)
                             try:
-                                session.ac("clickSelector", button, timeout=20.0)
+                                ac("clickSelector", button, timeout=20.0)
                                 node = session.wait_chooser(timeout=6.0)
+                                trace.write("← chooser %s"
+                                            % ("a file input" if node is not None
+                                               else "no dialog"))
                                 if node is not None:
                                     session.set_files(backend_node=node, files=paths)
                                     attached = True
                                 else:
-                                    selector = session.ac("anyFileInput", timeout=15.0)
+                                    selector = ac("anyFileInput", timeout=15.0)
                                     if selector:
                                         session.set_files(selector=selector, files=paths)
                                         attached = True
@@ -1701,8 +1794,11 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                 session.chooser(False)
                     if attached:
                         report["counts"]["photos"] += len(paths)
+                        trace.write("photos attached for %s: %d"
+                                    % (label, len(paths)))
                     else:
                         report["counts"]["photos_failed"] += len(paths)
+                        trace.write("photos NOT attached for %s" % label)
                         for url in [u for i, u in wanted if i == index]:
                             _manual(report, "Photo for %s: upload it yourself (%s)"
                                     % (label, url))
@@ -1715,7 +1811,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         if committed:
             _step(report, "apply", True, "saved when the combinations opened", say)
         else:
-            answer = session.ac("commit", timeout=30.0) or {}
+            answer = ac("commit", timeout=30.0) or {}
             if answer.get("ok"):
                 _step(report, "apply", True, answer.get("clicked", ""), say)
             else:
@@ -1731,6 +1827,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         report["error"] = squash(exc) or exc.__class__.__name__
         _step(report, "stopped", False, report["error"], say)
         session_error = exc
+        trace.write(traceback.format_exc())
     if session is not None and session_error is not None:
         snapshot = None
         try:
@@ -1739,5 +1836,11 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             snapshot = None
         if snapshot:
             report["snapshot"] = snapshot
+            trace.write("the page showed: %s" % _brief(snapshot, 4000))
+    for line in report["manual"]:
+        trace.write("left for you: %s" % line)
+    trace.write("finished ok=%s error=%s counts=%s"
+                % (report["ok"], report["error"] or "-", _brief(report["counts"])))
     _save_report(report, base)
+    trace.write("report saved: %s" % (Path(base) / REPORT_FILE))
     return report

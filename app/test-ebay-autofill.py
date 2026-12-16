@@ -602,6 +602,38 @@ class FakeFillTests(unittest.TestCase):
         saved = json.loads((folder / af.REPORT_FILE).read_text(encoding="utf-8"))
         self.assertEqual(saved["counts"]["fields"], 9)
 
+    def test_every_run_leaves_a_trace_of_what_it_asked_the_page(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True},
+                     "setCell": {"ok": True},
+                     "fileInput": '[data-ac-mark="ac9"]',
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, _session, folder = self.run_fill(responses)
+        self.assertEqual(report["log"], str(folder / af.LOG_FILE))
+        text = (folder / af.LOG_FILE).read_text(encoding="utf-8")
+        self.assertIn("=== fill ", text)                  # one header per run
+        self.assertIn("template=https://www.ebay.ca", text)
+        self.assertIn("→ ready", text)                    # every call, in order
+        self.assertIn("→ setCell", text)
+        self.assertIn("← ", text)                         # and every answer
+        self.assertIn("Card choice 1 of 3", text)         # the progress lines
+        self.assertIn("report saved:", text)
+
+    def test_the_summary_of_a_failed_run_points_at_the_trace(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True},
+                     "setCell": {"ok": False, "reason": "no price cell on the row"},
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, _session, folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        text = af.summary(report)
+        self.assertIn("Full trace:", text)
+        self.assertIn(str(folder / af.LOG_FILE), text)
+
     def test_photos_are_skipped_when_they_are_not_asked_for(self):
         report, session, _folder = self.run_fill({"ready": {"ready": True}},
                                                  photos=False)
@@ -752,6 +784,10 @@ class FakeFillTests(unittest.TestCase):
                          session=Exploding(), sleep=lambda _s: None, photos=False)
         self.assertFalse(report["ok"])
         self.assertIn("the socket went away", report["error"])
+        #  and the reason is in the trace too, with the calls that led to it
+        text = (Path(folder) / af.LOG_FILE).read_text(encoding="utf-8")
+        self.assertIn("the socket went away", text)
+        self.assertIn("Traceback", text)
 
     def test_no_template_url_stops_the_run_with_the_setting_named(self):
         folder = tempfile.mkdtemp()
