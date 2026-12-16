@@ -84,6 +84,13 @@ app/:
                                    template pages for them
   ebay_card_set.py                 prepare an eBay card-choice handoff with
                                    copyable fields, photos and local drafts
+  ebay_autofill.py                 open a browser this program can type into and fill eBay's Edit
+                                   variations form with the card set - the variation name, one value
+                                   per card, then SKU, price and quantity on every row and up to two
+                                   photos per card attached to that row - over the DevTools
+                                   protocol, clicking only controls whose own words allow it and
+                                   never List, Publish or Submit, with a report of what was entered
+                                   and what is left for a person
   ebay_skip.py                     the cards marked to skip in the Quick Lists,
                                    kept in ebay-skips.json beside the app: a
                                    marked card is left out of this page and every

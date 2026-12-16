@@ -1,0 +1,1148 @@
+#!/usr/bin/env python3
+"""Offline checks for the browser step that types a card set into eBay.
+
+Three layers are covered without eBay: the wire (a fake DevTools endpoint on
+localhost, so the WebSocket client and the request/event plumbing are
+exercised for real), the runner (a fake session that answers the page's
+functions with canned replies, so every path through ``fill`` - success,
+refusal, failure - is checked for what it reports), and the page script
+(against node, and against a fixture listing form under jsdom when that is
+installed, so the control-finding itself is tested rather than assumed).
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import ebay_autofill as af
+
+NODE = shutil.which("node")
+
+#: Where a jsdom install is looked for: an explicit path first, then the
+#: usual probe folder. Without it the DOM test skips with a note rather than
+#: failing - a Windows machine running the checklist has no node by default.
+JSDOM_ENV = "ALEX_COLLECT_NODE_MODULES"
+
+
+def sample_rows(count=3):
+    """Rows shaped the way the builder hands them over."""
+    rows = []
+    for number in range(1, count + 1):
+        rows.append({"label": "Card %d" % number,
+                     "sku": "SKU-%d" % number,
+                     "price": "%d.50" % (10 + number),
+                     "quantity": str(number),
+                     "images": ["https://example.com/%d-front.jpg" % number,
+                                "https://example.com/%d-back.jpg" % number]})
+    return rows
+
+
+class FakeSession:
+    """A page session that answers every call with a canned reply.
+
+    ``responses`` maps a function name to a value: a dict returned as itself
+    (copied, so a caller cannot mutate the script), a list popped once per
+    call, a callable run with the arguments, or ``None`` for the default
+    ``{"ok": True}``. Everything the runner does is recorded in ``calls``.
+    """
+
+    def __init__(self, responses=None, browser="Fake Chrome"):
+        self.responses = dict(responses or {})
+        self.calls = []
+        self.browser = browser
+        self.chooser_states = []
+        self.chooser_node = None
+        self.snapshot_calls = 0
+
+    def ac(self, name, *args, timeout=45.0):
+        self.calls.append((name, tuple(args)))
+        value = self.responses.get(name, None)
+        if isinstance(value, list):
+            return value.pop(0) if len(value) > 1 else value[0]
+        if callable(value):
+            return value(*args)
+        if isinstance(value, dict):
+            return dict(value)
+        if value is None:
+            return {"ok": True}
+        return value
+
+    def ensure_script(self):
+        self.calls.append(("init", ({"allow": list(af.ALLOW_CLICK),
+                                     "forbid": list(af.FORBIDDEN_CLICK)},)))
+        return {"ok": True}
+
+    def set_files(self, files=(), selector=None, backend_node=None):
+        self.calls.append(("set_files", selector, backend_node, tuple(files)))
+
+    def chooser(self, enabled):
+        self.chooser_states.append(bool(enabled))
+
+    def wait_chooser(self, timeout=6.0):
+        return self.chooser_node
+
+    def snapshot(self):
+        self.snapshot_calls += 1
+        return {"controls": [{"tag": "BUTTON", "text": "List item", "aria": "",
+                              "ph": "", "type": ""}], "dialogs": 1}
+
+
+class Frames:
+    """Reading masked client frames off a socket, for the fake endpoint."""
+
+    def __init__(self, sock):
+        self.sock = sock
+
+    def read(self, size):
+        data = b""
+        while len(data) < size:
+            chunk = self.sock.recv(size - len(data))
+            if not chunk:
+                raise EOFError("the client went away")
+            data += chunk
+        return data
+
+    def frame(self):
+        first, second = self.read(2)
+        opcode = first & 0x0F
+        masked = bool(second & 0x80)
+        size = second & 0x7F
+        if size == 126:
+            size = struct.unpack("!H", self.read(2))[0]
+        elif size == 127:
+            size = struct.unpack("!Q", self.read(8))[0]
+        mask = self.read(4) if masked else b""
+        payload = self.read(size)
+        if mask:
+            payload = bytes(byte ^ mask[index % 4]
+                            for index, byte in enumerate(payload))
+        return opcode, payload
+
+
+def server_frame(payload, opcode=0x1, fin=True):
+    """A frame a server sends - never masked, the protocol says so."""
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    header = bytearray([(0x80 if fin else 0x00) | opcode])
+    size = len(payload)
+    if size < 126:
+        header.append(size)
+    elif size < 65536:
+        header.append(126)
+        header += struct.pack("!H", size)
+    else:
+        header.append(127)
+        header += struct.pack("!Q", size)
+    return bytes(header) + payload
+
+
+class FakeDevTools:
+    """A DevTools endpoint on a thread: handshake first, then the script.
+
+    ``handshake=False`` skips the upgrade and lets the script answer the
+    raw request itself - that is how a refusal looks on the wire.
+    """
+
+    def __init__(self, script, handshake=True):
+        self.script = script
+        self.handshake = handshake
+        self.error = None
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.port = self.listener.getsockname()[1]
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        try:
+            connection, _address = self.listener.accept()
+            with connection:
+                connection.settimeout(15)
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        return
+                    head += chunk
+                if self.handshake:
+                    match = re.search(rb"Sec-WebSocket-Key: (\S+)", head)
+                    key = match.group(1).decode("ascii") if match else ""
+                    accept = base64.b64encode(hashlib.sha1(
+                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+                    ).digest()).decode("ascii")
+                    connection.sendall((
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode("ascii"))
+                self.script(connection, Frames(connection))
+        except Exception as exc:              # surfaced by the test itself
+            self.error = exc
+        finally:
+            try:
+                self.listener.close()
+            except OSError:
+                pass
+
+
+class WireTests(unittest.TestCase):
+    """The WebSocket client and the request/event plumbing, on a real socket."""
+
+    def connect(self, port):
+        socket_obj = af.WebSocket.connect("ws://127.0.0.1:%d/devtools/page/TEST" % port)
+        self.addCleanup(socket_obj.close)
+        return socket_obj
+
+    def test_request_gets_its_answer_and_events_are_kept(self):
+        def script(connection, frames):
+            event = json.dumps({"method": "Page.loadEventFired",
+                                "params": {"timestamp": 1}})
+            half = len(event) // 2
+            connection.sendall(server_frame(event[:half], fin=False))
+            connection.sendall(server_frame(event[half:], opcode=0x0))
+            connection.sendall(server_frame(b"ping-payload", opcode=0x9))
+            opcode, payload = frames.frame()
+            assert opcode == 0x1, "the client sent a text frame"
+            request = json.loads(payload)
+            pong_opcode, _pong = frames.frame()
+            assert pong_opcode == 0xA, "the client answered the ping with a pong"
+            connection.sendall(server_frame(
+                json.dumps({"id": request["id"], "result": {"value": 42}})))
+
+        endpoint = FakeDevTools(script)
+        connection = af.Connection(self.connect(endpoint.port))
+        result = connection.call("Runtime.evaluate", {"expression": "1"})
+        self.assertEqual(result, {"value": 42})
+        event = connection.wait_event("Page.loadEventFired", timeout=3)
+        self.assertEqual(event, {"timestamp": 1})
+        self.assertIsNone(endpoint.error)
+
+    def test_a_reply_larger_than_64k_is_read_whole(self):
+        big = "x" * 70000
+
+        def script(connection, frames):
+            _opcode, payload = frames.frame()
+            request = json.loads(payload)
+            connection.sendall(server_frame(
+                json.dumps({"id": request["id"], "result": {"value": big}})))
+
+        endpoint = FakeDevTools(script)
+        connection = af.Connection(self.connect(endpoint.port))
+        self.assertEqual(connection.call("Big"), {"value": big})
+        self.assertIsNone(endpoint.error)
+
+    def test_an_error_reply_is_named_rather_than_returned(self):
+        def script(connection, frames):
+            _opcode, payload = frames.frame()
+            request = json.loads(payload)
+            connection.sendall(server_frame(
+                json.dumps({"id": request["id"],
+                            "error": {"message": "Permission denied"}})))
+
+        endpoint = FakeDevTools(script)
+        connection = af.Connection(self.connect(endpoint.port))
+        with self.assertRaisesRegex(af.CDPError, "Permission denied"):
+            connection.call("DOM.enable")
+        self.assertIsNone(endpoint.error)
+
+    def test_a_refused_handshake_says_the_browser_refused_it(self):
+        def script(connection, _frames):
+            connection.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+
+        endpoint = FakeDevTools(script, handshake=False)
+        with self.assertRaisesRegex(af.CDPError, "refused"):
+            af.WebSocket.connect("ws://127.0.0.1:%d/devtools/page/X" % endpoint.port)
+
+    def test_a_closed_connection_is_reported_not_silently_empty(self):
+        def script(connection, _frames):
+            connection.close()
+
+        endpoint = FakeDevTools(script)
+        socket_obj = self.connect(endpoint.port)
+        with self.assertRaisesRegex(af.CDPError, "closed"):
+            socket_obj.recv_text(timeout=5)
+
+    def test_an_event_that_never_arrives_comes_back_as_none(self):
+        def script(connection, frames):
+            _opcode, payload = frames.frame()
+            request = json.loads(payload)
+            connection.sendall(server_frame(
+                json.dumps({"id": request["id"], "result": {}})))
+            # then say nothing at all
+
+        endpoint = FakeDevTools(script)
+        connection = af.Connection(self.connect(endpoint.port))
+        connection.call("Page.navigate")
+        self.assertIsNone(connection.wait_event("Page.loadEventFired", timeout=0.3))
+
+
+class TabTests(unittest.TestCase):
+    """Choosing and opening the tab the fill runs in."""
+
+    def serve(self, targets):
+        recorded = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def reply(self, payload):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                recorded.append(("GET", self.path))
+                if self.path.startswith("/json/list"):
+                    self.reply(list(targets))
+                elif self.path.startswith("/json/new"):
+                    query = urllib.parse.urlsplit(self.path).query
+                    self.reply({"type": "page",
+                                "url": urllib.parse.unquote(query),
+                                "webSocketDebuggerUrl": "ws://127.0.0.1/new"})
+                else:
+                    self.send_error(404)
+
+            def do_PUT(self):
+                recorded.append(("PUT", self.path))
+                if self.path.startswith("/json/new"):
+                    query = urllib.parse.urlsplit(self.path).query
+                    self.reply({"type": "page",
+                                "url": urllib.parse.unquote(query),
+                                "webSocketDebuggerUrl": "ws://127.0.0.1/new"})
+                else:
+                    self.send_error(404)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1], recorded
+
+    def test_an_open_listing_page_is_used_as_it_stands(self):
+        port, _recorded = self.serve([
+            {"type": "page", "url": "chrome://newtab",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/other"},
+            {"type": "page", "url": "https://www.ebay.ca/lstng/template?mode=edit",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/the-template"},
+        ])
+        target = af.ensure_tab(port, "https://www.ebay.ca/lstng/template?mode=edit")
+        self.assertEqual(target["webSocketDebuggerUrl"], "ws://127.0.0.1/the-template")
+
+    def test_a_page_that_is_not_a_listing_gets_a_new_tab_on_the_template(self):
+        port, recorded = self.serve([
+            {"type": "page", "url": "https://example.com/",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/elsewhere"},
+        ])
+        url = "https://www.ebay.ca/lstng/template?mode=edit&templateId=6765153012"
+        target = af.ensure_tab(port, url)
+        self.assertEqual(target["webSocketDebuggerUrl"], "ws://127.0.0.1/new")
+        self.assertEqual(target["url"], url)
+        self.assertTrue(any(method == "PUT" and path.startswith("/json/new?")
+                            for method, path in recorded), recorded)
+
+    def test_no_template_url_is_named_rather_than_opened_anywhere(self):
+        port, _recorded = self.serve([])
+        with self.assertRaisesRegex(af.CDPError, "Variations template URL"):
+            af.ensure_tab(port, "")
+
+
+class PageRuleTests(unittest.TestCase):
+    """The click rule, in Python, holding the line the page script holds."""
+
+    def test_editing_controls_are_allowed(self):
+        for text in ("Edit variations", "Add variations", "Variations",
+                     "Add", "Add variation options", "Continue", "Apply",
+                     "Done", "Next", "Save and close", "Edit price",
+                     "Edit quantity"):
+            self.assertTrue(af.click_allowed(text), text)
+
+    def test_publishing_controls_are_refused(self):
+        for text in ("List item", "List", "Publish", "Submit your listing",
+                     "Review listing", "Schedule", "Relist", "End listing",
+                     "Delete", "Remove", "Cancel", "Put it on sale",
+                     "Activate listing", ""):
+            self.assertFalse(af.click_allowed(text), text)
+
+    def test_a_control_that_says_both_is_refused(self):
+        #  The block list is checked first, so wording cannot smuggle a
+        #  publish past the allow list.
+        self.assertFalse(af.click_allowed("Edit and relist"))
+
+    def test_the_lists_the_script_gets_are_the_python_ones(self):
+        session = FakeSession({"ready": {"ready": True}})
+        with tempfile.TemporaryDirectory() as folder:
+            af.fill(sample_rows(2), folder,
+                    settings={"ebay_variations_template_url": "https://example.com/t"},
+                    session=session, sleep=lambda _s: None, photos=False)
+        first = session.calls[0]
+        self.assertEqual(first[0], "init")
+        self.assertEqual(first[1][0]["allow"], list(af.ALLOW_CLICK))
+        self.assertEqual(first[1][0]["forbid"], list(af.FORBIDDEN_CLICK))
+
+
+class PlanTests(unittest.TestCase):
+    """What the seller is told before the typing starts, and after."""
+
+    def test_plan_lists_the_work_in_order(self):
+        steps = af.plan(sample_rows(3))
+        self.assertEqual([step["name"] for step in steps],
+                         ["open", "variations", "attribute", "values",
+                          "grid", "fields", "photos", "apply"])
+        self.assertIn("enter 3 card choices", steps[3]["detail"])
+        self.assertIn("9 fields", steps[5]["detail"])
+        self.assertIn("6 files", steps[6]["detail"])
+
+    def test_plan_leaves_photos_out_when_there_are_none(self):
+        rows = sample_rows(2)
+        for row in rows:
+            row["images"] = []
+        self.assertNotIn("photos", [step["name"] for step in af.plan(rows)])
+
+    def test_describe_says_what_will_never_be_pressed(self):
+        text = af.describe(sample_rows(2))
+        self.assertIn("never presses List, Publish or Submit", text)
+        self.assertIn("open Edit variations", text)
+        self.assertIn("sign in to eBay there the first time", text)
+
+    def test_summary_reports_counts_and_that_nothing_was_published(self):
+        report = {"error": "", "manual": ["Card Two: price was not filled"],
+                  "counts": {"values": 2, "values_skipped": 1, "fields": 5,
+                             "fields_wanted": 6, "photos": 4}}
+        text = af.summary(report)
+        self.assertIn("Entered 2 card choices (1 already there)", text)
+        self.assertIn("filled 5 of 6 fields", text)
+        self.assertIn("Card Two: price was not filled", text)
+        self.assertIn("Nothing was published.", text)
+
+    def test_the_manual_list_is_capped_with_a_count_of_the_rest(self):
+        report = af.new_report({})
+        for number in range(af.MANUAL_LIMIT + 7):
+            af._manual(report, "problem %d" % number)
+        self.assertEqual(len(report["manual"]), af.MANUAL_LIMIT)
+        self.assertEqual(report["manual_omitted"], 7)
+
+    def test_rows_are_checked_before_anything_is_touched(self):
+        with self.assertRaisesRegex(ValueError, "between 2 and 250"):
+            af.check_rows(sample_rows(1))
+        duplicate = sample_rows(2)
+        duplicate[1]["label"] = "Card 1"
+        with self.assertRaisesRegex(ValueError, "unique"):
+            af.check_rows(duplicate)
+        missing = sample_rows(2)
+        missing[1]["price"] = ""
+        with self.assertRaisesRegex(ValueError, "price"):
+            af.check_rows(missing)
+
+    def test_photo_plan_takes_two_http_photos_per_card(self):
+        rows = sample_rows(2)
+        rows[0]["images"] = ["not-a-url", "https://example.com/only.jpg",
+                             "https://example.com/two.jpg",
+                             "https://example.com/three.jpg"]
+        rows[1]["images"] = []
+        self.assertEqual(af.photo_plan(rows),
+                         [(0, "https://example.com/only.jpg"),
+                          (0, "https://example.com/two.jpg")])
+
+
+class LaunchTests(unittest.TestCase):
+    """Starting (or reusing) a browser this program can type into."""
+
+    def test_launch_args_carry_the_profile_port_and_page(self):
+        args = af.launch_args("/opt/chrome/chrome", Path("/app/ebay-browser"),
+                              9333, "https://www.ebay.ca/lstng/template?x=1")
+        self.assertEqual(args[0], "/opt/chrome/chrome")
+        self.assertIn("--remote-debugging-port=9333", args)
+        self.assertIn("--user-data-dir=/app/ebay-browser", args)
+        self.assertIn("--no-first-run", args)
+        self.assertEqual(args[-1], "https://www.ebay.ca/lstng/template?x=1")
+
+    def test_the_profile_lives_under_the_app_folder(self):
+        self.assertEqual(af.profile_dir("/somewhere/app"),
+                         Path("/somewhere/app") / af.PROFILE_NAME)
+
+    def test_firefox_is_named_rather_than_silently_swapped(self):
+        with self.assertRaisesRegex(af.CDPError, "Firefox"):
+            af.resolve_executable({"browser_name": "firefox"})
+
+    def test_the_chosen_browser_is_the_one_used(self):
+        found = {"chrome": "/bin/chrome", "brave": "/bin/brave"}
+        with patch.object(af, "browser_executable",
+                          side_effect=lambda key: found.get(key, "")):
+            self.assertEqual(af.resolve_executable({"browser_name": "chrome"}),
+                             "/bin/chrome")
+            self.assertEqual(af.resolve_executable({"browser_name": "brave"}),
+                             "/bin/brave")
+            #  "system" means whichever Chrome-family browser is there, in
+            #  the order Edge, Chrome, Brave.
+            self.assertEqual(af.resolve_executable({"browser_name": "system"}),
+                             "/bin/chrome")
+        with patch.object(af, "browser_executable", return_value=""):
+            with self.assertRaisesRegex(af.CDPError, "Chrome, Edge or Brave"):
+                af.resolve_executable({"browser_name": ""})
+
+    def test_browser_names_reads_back_human(self):
+        self.assertEqual(af.browser_label("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"),
+                         "Microsoft Edge")
+        self.assertEqual(af.browser_label("/usr/bin/google-chrome"), "Google Chrome")
+        self.assertEqual(af.browser_label("/opt/BraveBrowser"), "Brave")
+
+
+class PhotoTests(unittest.TestCase):
+    """Downloading the photos that are attached to each variation."""
+
+    def test_photos_are_saved_per_row_and_failures_are_named(self):
+        def get(url):
+            if "missing" in url:
+                raise ValueError("404")
+            if url.endswith(".png"):
+                return "image/png", b"\x89PNG\r\n\x1a\n" + b"rest"
+            return "image/jpeg", b"\xff\xd8\xff" + b"rest"
+
+        wanted = [(0, "https://example.com/a.jpg"),
+                  (0, "https://example.com/missing.jpg"),
+                  (1, "https://example.com/b.png")]
+        with tempfile.TemporaryDirectory() as folder:
+            files, problems = af.fetch_photos(wanted, folder, get=get)
+            self.assertEqual([path.name for path in files[0]],
+                             ["row001-1.jpg"])
+            self.assertEqual([path.name for path in files[1]],
+                             ["row002-1.png"])
+            self.assertEqual(len(problems), 1)
+            self.assertIn("missing.jpg", problems[0])
+            self.assertTrue((Path(folder) / "row002-1.png").is_file())
+
+    def test_a_photo_that_cannot_be_prepared_is_a_problem_not_a_crash(self):
+        #  A webp the shop serves cannot be turned into a JPEG without
+        #  Pillow; with Pillow it still fails on these bytes. Either way the
+        #  run carries on and says which photo it was.
+        def get(_url):
+            return "image/webp", b"not really an image"
+
+        with tempfile.TemporaryDirectory() as folder:
+            files, problems = af.fetch_photos([(0, "https://example.com/x.webp")],
+                                              folder, get=get)
+            self.assertEqual(files, {})
+            self.assertEqual(len(problems), 1)
+            self.assertIn("x.webp", problems[0])
+
+    def test_the_download_uses_the_shops_own_url(self):
+        seen = []
+
+        def get(url):
+            seen.append(url)
+            return "image/jpeg", b"\xff\xd8\xffdata"
+
+        with tempfile.TemporaryDirectory() as folder:
+            af.fetch_photos([(0, "https://shop.example/photo.jpg")], folder, get=get)
+        self.assertEqual(seen, ["https://shop.example/photo.jpg"])
+
+
+class FakeFillTests(unittest.TestCase):
+    """The runner, end to end against a session that answers like a page."""
+
+    def run_fill(self, responses, rows=None, **kwargs):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        settings = kwargs.pop("settings", {
+            "ebay_variations_template_url":
+                "https://www.ebay.ca/lstng/template?mode=edit&templateId=1"})
+        kwargs.setdefault("sleep", lambda _seconds: None)
+        kwargs.setdefault("session", FakeSession(responses))
+        #  The photos come from a shop that is not reachable from a test, so
+        #  the download is answered here unless a test brings its own.
+        kwargs.setdefault("get", lambda _url: ("image/jpeg", b"\xff\xd8\xffdata"))
+        report = af.fill(rows or sample_rows(), folder, settings=settings, **kwargs)
+        return report, kwargs["session"], Path(folder)
+
+    def test_a_whole_run_types_everything_and_reports_clean(self):
+        responses = {"ready": {"ready": True},
+                     "inVariations": True,
+                     "setAttributeName": {"ok": True, "strategy": "typed into the name field"},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True, "strategy": "already open"},
+                     "setCell": {"ok": True, "strategy": "typed into the cell"},
+                     "fileInput": '[data-ac-mark="ac9"]',
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, session, folder = self.run_fill(responses)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["error"], "")
+        self.assertEqual(report["browser"], "Fake Chrome")
+        counts = report["counts"]
+        self.assertEqual(counts["values"], 3)
+        self.assertEqual(counts["fields"], 9)
+        self.assertEqual(counts["photos"], 6)
+        self.assertEqual(report["manual"], [])
+        names = [step["name"] for step in report["steps"]]
+        self.assertEqual(names, ["open", "wait", "variations", "attribute",
+                                 "values", "grid", "fields", "photos", "apply"])
+        #  every row got its three fields and its two photos
+        self.assertEqual(sum(1 for name, *_rest in session.calls if name == "setCell"), 9)
+        self.assertEqual(sum(1 for name, *_rest in session.calls if name == "set_files"), 3)
+        saved = json.loads((folder / af.REPORT_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(saved["counts"]["fields"], 9)
+
+    def test_photos_are_skipped_when_they_are_not_asked_for(self):
+        report, session, _folder = self.run_fill({"ready": {"ready": True}},
+                                                 photos=False)
+        self.assertTrue(report["ok"], report)
+        self.assertFalse(any(name == "set_files"
+                             for name, *_rest in session.calls))
+        self.assertEqual(report["counts"]["photos"], 0)
+
+    def test_a_field_the_page_refuses_is_left_for_the_seller(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True},
+                     "setCell": {"ok": False, "reason": "no price cell on the row"},
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, _session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"], "")
+        self.assertEqual(report["counts"]["fields_failed"], 9)
+        self.assertEqual(len(report["manual"]), 9)
+        self.assertIn("Card 1: sku was not filled", report["manual"][0])
+
+    def test_a_card_choice_the_editor_refuses_stops_before_the_grid(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True},
+                     "addValue": {"ok": False, "reason": "no value box in the variations editor"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("no card choices were entered", report["error"])
+        self.assertEqual(report["counts"]["values_failed"], 3)
+        self.assertFalse(any(name == "setCell" for name, *_rest in session.calls))
+
+    def test_the_editor_being_unnameable_says_what_to_do_by_hand(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": False,
+                                          "reason": "no variation name field found"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("Card choice", report["error"])
+        self.assertIn("in the dialog yourself", report["error"])
+        self.assertFalse(any(name == "addValue" for name, *_rest in session.calls))
+
+    def test_a_page_that_never_shows_variations_saves_a_snapshot(self):
+        responses = {"ready": {"ready": True}, "inVariations": False,
+                     "openVariations": {"ok": False, "reason": "nothing visible"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("Edit variations could not be found", report["error"])
+        self.assertEqual(session.snapshot_calls, 1)
+        self.assertEqual(report["snapshot"]["controls"][0]["text"], "List item")
+
+    def test_a_grid_that_never_appears_is_reported_as_such(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True, "strategy": "clicked Continue"},
+                     "gridReady": False}
+        report, _session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("combinations did not appear", report["error"])
+
+    def test_a_page_that_never_loads_is_named_not_hung_on(self):
+        report, _session, _folder = self.run_fill({"ready": {"ready": False}},
+                                                  photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("did not finish loading", report["error"])
+
+    def test_applying_is_left_for_the_seller_when_the_dialog_has_no_apply(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True},
+                     "addValue": {"ok": True}, "toGrid": {"ok": True},
+                     "setCell": {"ok": True},
+                     "commit": {"ok": False, "reason": "no Apply control in the editor"}}
+        report, _session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("Press Apply" in item for item in report["manual"]))
+
+    def test_photos_go_through_a_file_input_when_the_page_has_one(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True}, "addValue": {"ok": True},
+                     "toGrid": {"ok": True}, "setCell": {"ok": True},
+                     "fileInput": '[data-ac-mark="ac1"]',
+                     "commit": {"ok": True}}
+        report, session, _folder = self.run_fill(responses)
+        attached = [call for call in session.calls if call[0] == "set_files"]
+        self.assertEqual(len(attached), 3)
+        self.assertTrue(all(call[1] == '[data-ac-mark="ac1"]' for call in attached))
+        self.assertTrue(report["ok"], report)
+
+    def test_photos_go_through_a_file_chooser_when_there_is_no_input(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True}, "addValue": {"ok": True},
+                     "toGrid": {"ok": True}, "setCell": {"ok": True},
+                     "fileInput": "", "photoButton": '[data-ac-mark="ac2"]',
+                     "commit": {"ok": True}}
+        session = FakeSession(responses)
+        session.chooser_node = 4242
+        report, session, _folder = self.run_fill(responses, session=session)
+        order = [name for name, *_rest in session.calls]
+        self.assertIn("clickSelector", order)
+        attached = [call for call in session.calls if call[0] == "set_files"]
+        self.assertEqual(len(attached), 3)
+        self.assertTrue(all(call[2] == 4242 for call in attached), attached)
+        self.assertEqual(session.chooser_states, [True, False] * 3)
+        self.assertTrue(report["ok"], report)
+
+    def test_a_photo_with_no_control_to_attach_it_is_left_with_its_url(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True}, "addValue": {"ok": True},
+                     "toGrid": {"ok": True}, "setCell": {"ok": True},
+                     "fileInput": "", "photoButton": "",
+                     "commit": {"ok": True}}
+        report, _session, _folder = self.run_fill(responses)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["counts"]["photos"], 0)
+        self.assertEqual(report["counts"]["photos_failed"], 6)
+        self.assertTrue(any(
+            item.startswith("Photo for Card 1: upload it yourself "
+                            "(https://example.com/1-front.jpg)")
+            for item in report["manual"]), report["manual"])
+
+    def test_a_photo_that_cannot_be_downloaded_is_reported(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True}, "addValue": {"ok": True},
+                     "toGrid": {"ok": True}, "setCell": {"ok": True},
+                     "commit": {"ok": True}}
+
+        def no_photos(_url):
+            raise ValueError("the shop refused the request")
+
+        report, _session, _folder = self.run_fill(responses, get=no_photos)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("Photo could not be downloaded" in item
+                            for item in report["manual"]))
+
+    def test_the_run_never_raises_no_matter_what_breaks(self):
+        class Exploding(FakeSession):
+            def ensure_script(self):
+                raise af.CDPError("the socket went away")
+
+            def ac(self, name, *args, **kwargs):
+                raise af.CDPError("the socket went away")
+
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        report = af.fill(sample_rows(), folder,
+                         settings={"ebay_variations_template_url": "https://example.com/t"},
+                         session=Exploding(), sleep=lambda _s: None, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("the socket went away", report["error"])
+
+    def test_no_template_url_stops_the_run_with_the_setting_named(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        report = af.fill(sample_rows(), folder, settings={}, session=None,
+                         sleep=lambda _s: None, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("Variations template URL", report["error"])
+
+    def test_a_firefox_choice_is_reported_before_anything_starts(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        report = af.fill(sample_rows(), folder,
+                         settings={"browser_name": "firefox",
+                                   "ebay_variations_template_url": "https://example.com/t"},
+                         session=None, sleep=lambda _s: None, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("Firefox", report["error"])
+
+    def test_a_row_missing_its_price_stops_before_the_browser_opens(self):
+        rows = sample_rows(2)
+        rows[1]["price"] = ""
+        report, session, _folder = self.run_fill({}, rows=rows, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("price", report["error"])
+        self.assertEqual(session.calls, [])
+
+
+class SessionScriptTests(unittest.TestCase):
+    """Installing the page script: present or not, and configured either way."""
+
+    class StubConnection:
+        def __init__(self, present=False):
+            self.present = present
+            self.expressions = []
+
+        def evaluate(self, expression, timeout=40.0):
+            self.expressions.append(expression)
+            if expression.startswith("typeof __ac"):
+                return self.present
+            if expression == af.SCRIPT:
+                self.present = True
+                return None
+            return {"ok": True}
+
+    def test_the_script_is_installed_when_the_page_has_not_it(self):
+        connection = self.StubConnection(present=False)
+        session = af.Session(connection, browser="test")
+        session.ensure_script()
+        self.assertTrue(connection.expressions[0].startswith("typeof __ac"))
+        self.assertEqual(connection.expressions[1], af.SCRIPT)
+        self.assertTrue(connection.expressions[2].startswith("__ac.init"))
+
+    def test_a_page_that_already_has_the_script_is_not_rewritten(self):
+        connection = self.StubConnection(present=True)
+        session = af.Session(connection, browser="test")
+        session.ensure_script()
+        self.assertEqual(len(connection.expressions), 2)
+        self.assertNotIn(af.SCRIPT, connection.expressions)
+        self.assertTrue(connection.expressions[1].startswith("__ac.init"))
+
+
+def node_available():
+    return bool(NODE)
+
+
+def write_script(folder):
+    path = Path(folder) / "script.js"
+    path.write_text(af.SCRIPT, encoding="utf-8")
+    return path
+
+
+class ScriptTests(unittest.TestCase):
+    """The page script, checked by node: syntax first, then its own rule."""
+
+    def run_node(self, source, name="driver.js"):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        script = write_script(folder)
+        driver = Path(folder) / name
+        driver.write_text(source.replace("__SCRIPT__", str(script)),
+                          encoding="utf-8")
+        return subprocess.run([NODE, str(driver)], capture_output=True,
+                              text=True, timeout=120)
+
+    @unittest.skipUnless(node_available(), "node is not installed")
+    def test_the_script_parses(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        script = write_script(folder)
+        result = subprocess.run([NODE, "--check", str(script)],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(node_available(), "node is not installed")
+    def test_the_click_rule_and_value_typer_work_in_node(self):
+        #  Double-encoded: the driver reads a JSON string and parses it, the
+        #  same way a page would be handed its configuration.
+        cfg = json.dumps(json.dumps({"allow": list(af.ALLOW_CLICK),
+                                     "forbid": list(af.FORBIDDEN_CLICK)}))
+        driver = """
+const ac = require("__SCRIPT__");
+const cfg = JSON.parse(%s);
+ac.init(cfg);
+const helpers = ac._helpers;
+function assert(condition, what) {
+  if (!condition) { console.error("FAIL: " + what); process.exit(1); }
+}
+assert(helpers.allowed("Edit variations") === true, "Edit variations is allowed");
+assert(helpers.allowed("Apply") === true, "Apply is allowed");
+assert(helpers.allowed("List item") === false, "List item is refused");
+assert(helpers.allowed("Publish") === false, "Publish is refused");
+assert(helpers.allowed("Review listing") === false, "Review is refused");
+assert(helpers.allowed("") === false, "nothing to click is refused");
+
+let clicks = 0;
+const good = { nodeType: 1, textContent: "Edit variations", disabled: false,
+               getAttribute: function () { return null; },
+               click: function () { clicks += 1; } };
+const bad = { nodeType: 1, textContent: "List item", disabled: false,
+              getAttribute: function () { return null; },
+              click: function () { clicks += 1; } };
+assert(helpers.safeClick(good).ok === true, "the allowed control is clicked");
+assert(helpers.safeClick(bad).ok === false, "the publishing control is refused");
+assert(clicks === 1, "only the allowed control was clicked");
+
+const input = { value: "old" };
+helpers.setNativeValue(input, "12.50");
+assert(input.value === "12.50", "the value was set the way React notices");
+assert(helpers.fieldMatches("Start price", "price") === true, "price header found");
+assert(helpers.fieldMatches("Custom label (SKU)", "sku") === true, "sku header found");
+assert(helpers.fieldMatches("Card choice", "sku") === false, "card choice is not a sku");
+assert(helpers.squash("  a\\n b  ") === "a b", "whitespace is squashed");
+console.log("node ok");
+""" % cfg
+        result = self.run_node(driver)
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        self.assertIn("node ok", result.stdout)
+
+
+FIXTURE = """<!doctype html>
+<html><head><meta charset="utf-8"><title>listing form fixture</title></head>
+<body>
+<button id="editVars" aria-label="Edit variations">Edit variations</button>
+<button id="listItem">List item</button>
+<input id="customLabel" placeholder="Custom label (SKU)">
+<div id="editor" role="dialog" hidden>
+  <h2>Edit variations</h2>
+  <label for="attrName">Variation name</label>
+  <input id="attrName" placeholder="Name your variation">
+  <input id="valueBox" placeholder="Add a value">
+  <button id="addBtn">Add</button>
+  <ul id="chips"></ul>
+  <button id="continueBtn">Continue</button>
+  <div id="grid" hidden>
+    <table>
+      <thead><tr><th>Card choice</th><th>SKU</th><th>Price</th>
+      <th>Quantity</th><th>Photo</th></tr></thead>
+      <tbody id="gridBody"></tbody>
+    </table>
+  </div>
+  <button id="applyBtn">Apply</button>
+</div>
+<script>
+(function () {
+  var editor = document.getElementById("editor");
+  document.getElementById("editVars").addEventListener("click", function () {
+    editor.hidden = false;
+  });
+  document.getElementById("listItem").addEventListener("click", function () {
+    window.__listed = true;
+  });
+  document.getElementById("applyBtn").addEventListener("click", function () {
+    window.__applied = true;
+  });
+  function addNow() {
+    var box = document.getElementById("valueBox");
+    var value = box.value.trim();
+    if (!value) return;
+    var li = document.createElement("li");
+    li.textContent = value;
+    document.getElementById("chips").appendChild(li);
+    box.value = "";
+  }
+  document.getElementById("addBtn").addEventListener("click", addNow);
+  document.getElementById("valueBox").addEventListener("keydown", function (event) {
+    if (event.key === "Enter") { event.preventDefault(); addNow(); }
+  });
+  document.getElementById("continueBtn").addEventListener("click", function () {
+    document.getElementById("grid").hidden = false;
+    var body = document.getElementById("gridBody");
+    body.innerHTML = "";
+    Array.prototype.forEach.call(document.querySelectorAll("#chips li"), function (chip) {
+      var tr = document.createElement("tr");
+      function textCell(text) {
+        var td = document.createElement("td");
+        td.textContent = text;
+        tr.appendChild(td);
+      }
+      textCell(chip.textContent);
+      var sku = document.createElement("td");
+      var skuInput = document.createElement("input");
+      skuInput.placeholder = "SKU";
+      sku.appendChild(skuInput);
+      tr.appendChild(sku);
+      var price = document.createElement("td");
+      var priceInput = document.createElement("input");
+      priceInput.placeholder = "Price";
+      price.appendChild(priceInput);
+      tr.appendChild(price);
+      var qty = document.createElement("td");
+      var qtyButton = document.createElement("button");
+      qtyButton.setAttribute("aria-label", "Edit quantity");
+      qtyButton.textContent = "Edit";
+      qty.appendChild(qtyButton);
+      tr.appendChild(qty);
+      var photo = document.createElement("td");
+      var photoButton = document.createElement("button");
+      photoButton.setAttribute("aria-label", "Add photo");
+      photoButton.textContent = "Add photo";
+      var fileInput = document.createElement("input");
+      fileInput.type = "file";
+      photo.appendChild(photoButton);
+      photo.appendChild(fileInput);
+      tr.appendChild(photo);
+      body.appendChild(tr);
+    });
+  });
+  document.getElementById("gridBody").addEventListener("click", function (event) {
+    var target = event.target;
+    var button = target && target.closest ?
+      target.closest('button[aria-label="Edit quantity"]') : null;
+    if (!button) return;
+    var td = button.parentNode;
+    td.innerHTML = "";
+    var input = document.createElement("input");
+    input.placeholder = "Quantity";
+    td.appendChild(input);
+    input.focus();
+  });
+})();
+</script>
+</body></html>"""
+
+DOM_DRIVER = """
+const fs = require("fs");
+const path = require("path");
+const { JSDOM } = require("jsdom");
+const html = fs.readFileSync(path.join(__dirname, "fixture.html"), "utf8");
+const script = fs.readFileSync("__SCRIPT__", "utf8");
+const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, "cfg.json"), "utf8"));
+const dom = new JSDOM(html, {
+  runScripts: "dangerously",
+  url: "https://www.ebay.ca/lstng/template?mode=edit&templateId=6765153012"
+});
+dom.window.eval(script);
+const ac = dom.window.__ac;
+const document = dom.window.document;
+function assert(condition, what) {
+  if (!condition) { console.error("FAIL: " + what); process.exit(1); }
+}
+(async function () {
+  ac.init(cfg);
+  assert(ac._helpers.allowed("List item") === false, "the List item button is refused");
+
+  //  Before the dialog is open: the listing form alone is not the
+  //  variations editor, and its own Custom label field is not the field
+  //  the variation's name goes into.
+  assert(ac.inVariations() === false, "the listing form alone does not count as the editor");
+  let result = ac.setAttributeName("Card choice");
+  assert(result.ok === false, "with no dialog open there is no name field to type into");
+  assert(document.getElementById("customLabel").value === "",
+         "the Custom label field is never touched");
+
+  result = ac.openVariations();
+  assert(result.ok && result.clicked === "Edit variations",
+         "Edit variations clicked: " + JSON.stringify(result));
+  assert(ac.inVariations(), "the dialog counts as the variations editor");
+  assert(document.getElementById("editor").hidden === false, "the dialog is open");
+
+  result = ac.setAttributeName("Card choice");
+  assert(result.ok, "the variation was named: " + JSON.stringify(result));
+  assert(document.getElementById("attrName").value === "Card choice",
+         "the name field holds Card choice");
+
+  result = await ac.addValue("Card One");
+  assert(result.ok && !result.skipped, "first card choice typed: " + JSON.stringify(result));
+  result = await ac.addValue("Card Two");
+  assert(result.ok, "second card choice typed: " + JSON.stringify(result));
+  result = await ac.addValue("Card One");
+  assert(result.ok && result.skipped, "the repeat was noticed, not typed twice");
+  assert(document.querySelectorAll("#chips li").length === 2, "two chips in the dialog");
+
+  result = await ac.toGrid("Card One");
+  assert(result.ok, "the combinations were opened: " + JSON.stringify(result));
+  assert(ac.gridReady("Card One") === true, "the grid is ready");
+  assert(document.querySelectorAll("#gridBody tr").length === 2, "one row per card");
+
+  result = await ac.setCell("Card One", "sku", "ABC-1");
+  assert(result.ok, "sku typed: " + JSON.stringify(result));
+  result = await ac.setCell("Card One", "price", "12.50");
+  assert(result.ok, "price typed: " + JSON.stringify(result));
+  result = await ac.setCell("Card One", "quantity", "3");
+  assert(result.ok, "quantity typed through its edit button: " + JSON.stringify(result));
+  result = await ac.setCell("Card One", "sku", "ABC-1");
+  assert(result.ok && result.strategy === "already filled",
+         "a filled cell is left alone: " + JSON.stringify(result));
+
+  const row = ac._helpers.rowFor("Card One");
+  assert(row, "the row for Card One is found");
+  const values = Array.prototype.map.call(
+    row.querySelectorAll("input"), function (input) { return input.value; });
+  assert(values.indexOf("ABC-1") !== -1, "the sku input holds ABC-1: " + values.join("|"));
+  assert(values.indexOf("12.50") !== -1, "the price input holds 12.50: " + values.join("|"));
+  assert(values.indexOf("3") !== -1, "the quantity input holds 3: " + values.join("|"));
+
+  const fileSelector = ac.fileInput("Card One");
+  assert(/^\\[data-ac-mark=/.test(fileSelector), "the photo input is marked: " + fileSelector);
+  assert(document.querySelector(fileSelector), "the selector finds the file input");
+  const photoSelector = ac.photoButton("Card One");
+  assert(photoSelector, "the photo control is marked: " + photoSelector);
+  result = ac.clickSelector(photoSelector);
+  assert(result.ok, "the photo control clicks: " + JSON.stringify(result));
+
+  result = ac._helpers.safeClick(document.getElementById("listItem"));
+  assert(result.ok === false, "the List item button is refused by the script");
+  assert(!dom.window.__listed, "nothing published by the refusal");
+
+  const snapshot = ac.snapshot();
+  assert(snapshot.controls.some(function (control) {
+    return /Edit variations/.test(control.aria + " " + control.text);
+  }), "the snapshot lists the control the run used");
+
+  result = ac.commit();
+  assert(result.ok && dom.window.__applied,
+         "Apply pressed inside the dialog: " + JSON.stringify(result));
+  console.log("jsdom ok");
+})().catch(function (error) {
+  console.error("FAIL: " + (error && error.stack || error));
+  process.exit(1);
+});
+"""
+
+
+def jsdom_folder():
+    """The folder whose ``node_modules`` holds jsdom, or ``None``.
+
+    Asked for through ``ALEX_COLLECT_NODE_MODULES`` (the install folder or
+    its ``node_modules``), then the usual probe folder, then beside the test.
+    """
+    candidates = []
+    if os.environ.get(JSDOM_ENV):
+        candidates.append(Path(os.environ[JSDOM_ENV]))
+    candidates.append(Path(tempfile.gettempdir()) / "jsdom-probe")
+    candidates.append(Path(__file__).resolve().parent)
+    for candidate in candidates:
+        if (candidate / "jsdom" / "package.json").is_file():
+            return candidate.parent if candidate.name == "node_modules" else candidate
+        if (candidate / "node_modules" / "jsdom" / "package.json").is_file():
+            return candidate
+    return None
+
+
+@unittest.skipUnless(node_available() and jsdom_folder(),
+                     "jsdom is not installed (npm install jsdom, "
+                     "then set %s)" % JSDOM_ENV)
+class DomTests(unittest.TestCase):
+    """The script against a fixture listing form: the real control-finding."""
+
+    def test_the_script_fills_a_listing_form_like_ebays(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        script = write_script(folder)
+        (Path(folder) / "fixture.html").write_text(FIXTURE, encoding="utf-8")
+        (Path(folder) / "cfg.json").write_text(
+            json.dumps({"allow": list(af.ALLOW_CLICK),
+                        "forbid": list(af.FORBIDDEN_CLICK)}), encoding="utf-8")
+        driver = Path(folder) / "dom-driver.js"
+        driver.write_text(DOM_DRIVER.replace("__SCRIPT__", str(script)),
+                          encoding="utf-8")
+        #  node finds jsdom through NODE_PATH, so the driver stays in its own
+        #  folder beside the fixture it reads.
+        environment = dict(os.environ)
+        environment["NODE_PATH"] = str(jsdom_folder() / "node_modules")
+        result = subprocess.run([NODE, str(driver)], capture_output=True,
+                                text=True, timeout=180, cwd=str(folder),
+                                env=environment)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("jsdom ok", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

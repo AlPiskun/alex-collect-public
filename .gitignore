@@ -28,6 +28,12 @@ app/sku-audit-*.csv
 app/*-missing-*.csv
 app/ebay_fill/
 app/ebay-skips.json
+# The eBay form fill: the driven browser's own profile, the port of the
+# window it left running, its downloaded photos and the last run's report
+app/ebay-browser-profile/
+app/ebay-autofill-photos/
+app/ebay-autofill-state.json
+app/ebay-autofill-report.json
 
 # The whole output of a failing check, kept for a bug report
 check-failures/

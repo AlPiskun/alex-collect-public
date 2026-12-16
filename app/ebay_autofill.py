@@ -1,0 +1,1743 @@
+#!/usr/bin/env python3
+"""Type a card set into eBay's own Edit variations form - and never publish.
+
+The card set handoff (``ebay_card_set``) already has every number the eBay
+variations editor asks for: one card choice per card, and each card's SKU,
+CAD price, quantity and photos. Entering them by hand is hundreds of
+keystrokes, so this module does the typing.
+
+How the typing reaches eBay
+---------------------------
+There is no eBay API here and nothing is submitted: the program drives a
+browser window of its own (Chrome, Edge or Brave, found with
+``browser_utils``) over the Chrome DevTools protocol - a WebSocket spoken to
+``127.0.0.1`` only, implemented here with the standard library so the app
+gains no dependency. The window starts with its own profile folder under the
+app folder, so it stays signed in between runs and never disturbs the
+seller's normal browser.
+
+Inside the page, a small script (``SCRIPT``) finds controls by what they say
+rather than by class names, because eBay's markup is not ours to depend on.
+Every click goes through one rule: the control's own words must match the
+allow list and must not match the block list. ``List``, ``Publish``,
+``Submit``, ``Review``, ``Schedule`` and friends are on the block list, so
+the one thing this module will never do is publish a listing - the last
+click, Apply inside the Edit variations dialog, only puts the variations
+into the listing form for a person to check.
+
+Because the page is eBay's, a step can fail: a control can be renamed, a
+dialog can change shape. Every run says exactly what it entered, what it
+could not, and what is left for a person - and on a failure it saves a
+snapshot of the controls it could see, which is what the next fix is written
+from. Nothing here ever raises into the caller: a run always comes back as a
+report.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from browser_utils import browser_executable
+from process_utils import no_window_kwargs
+from user_settings import normalize_web_url
+
+#: The variation attribute eBay's dialog is given. "Card choice" is the name
+#: the handoff page already uses, so what the seller reads on the page is
+#: what appears in the listing.
+ATTRIBUTE = "Card choice"
+
+#: How many of a card's photos are attached to its variation - front and
+#: back, the same two the Quick List and the handoff treat as the card.
+PHOTO_LIMIT = 2
+
+#: Where the port of a browser this program started last time is remembered,
+#: so the second run reuses the window instead of opening another one.
+STATE_FILE = "ebay-autofill-state.json"
+
+#: The last run's report, kept beside the app: what was typed, what was not.
+REPORT_FILE = "ebay-autofill-report.json"
+
+#: The profile folder of the driven browser. Separate from the seller's own
+#: profile so the two never fight over a lock, and so the eBay sign-in
+#: survives between runs.
+PROFILE_NAME = "ebay-browser-profile"
+
+#: Where photos are downloaded before they are attached to the form.
+PHOTO_DIR = "ebay-autofill-photos"
+
+LAUNCH_TIMEOUT = 25
+READY_TRIES = 40
+READY_INTERVAL = 1.5
+OPEN_TRIES = 40
+OPEN_INTERVAL = 1.5
+
+#: The manual list is shown in a dialog: past this many entries it is
+#: summarised, because 750 lines of "price not found" helps nobody.
+MANUAL_LIMIT = 40
+
+#: The words a control must carry before this program will click it. Every
+#: pattern is searched (not anchored to the whole string only where the
+#: pattern says so), case-insensitively, by Python and by the page script
+#: alike - ``click_allowed`` is the Python mirror of the script's rule, and
+#: the tests keep the two agreeing.
+ALLOW_CLICK = (
+    r"^(edit|add|manage|change|update|set up|open)( your)?( or edit)? variations?$",
+    r"^variations?$",
+    r"^add\b",
+    r"^continue$",
+    r"^apply$",
+    r"^done$",
+    r"^next$",
+    r"^save and close$",
+    r"^edit\b",
+)
+
+#: And the words that stop any click, checked first: a control that says
+#: one of these is never pressed, whatever else it also says. Publishing is
+#: the seller's own last step, always.
+FORBIDDEN_CLICK = (
+    r"publish",
+    r"^list\b",
+    r"\blist it\b",
+    r"submit",
+    r"schedule",
+    r"relist",
+    r"^end\b",
+    r"delete",
+    r"remove",
+    r"cancel",
+    r"review",
+    r"activate",
+    r"put .*on sale",
+)
+
+
+class CDPError(Exception):
+    """A browser-protocol problem, phrased for the person running the fill."""
+
+
+def squash(value):
+    """One line of text, whatever whitespace the page gave it."""
+    return re.sub(r"\s+", " ", str(value if value is not None else "")).strip()
+
+
+def click_allowed(text):
+    """The page script's click rule, in Python, so the tests can hold it.
+
+    Block list first: a control that says "List" is refused even when the
+    rest of its words would have allowed it.
+    """
+    text = squash(text)
+    if not text:
+        return False
+    if any(re.search(pattern, text, re.I) for pattern in FORBIDDEN_CLICK):
+        return False
+    return any(re.search(pattern, text, re.I) for pattern in ALLOW_CLICK)
+
+
+def check_rows(rows):
+    """The same rules the handoff validates, without importing it.
+
+    A fill starts from rows a person has already checked in the builder;
+    this is the backstop for a caller that has not.
+    """
+    rows = list(rows or [])
+    if not 2 <= len(rows) <= 250:
+        raise ValueError("Choose between 2 and 250 cards.")
+    labels = set()
+    for row in rows:
+        label = squash(row.get("label"))
+        if not label or label.casefold() in labels:
+            raise ValueError("Every variation needs a unique, non-empty card choice.")
+        labels.add(label.casefold())
+        price, quantity = squash(row.get("price")), squash(row.get("quantity"))
+        if not price or not quantity:
+            raise ValueError("Each card needs a price and a quantity before the form is filled.")
+
+
+def photo_plan(rows, limit=PHOTO_LIMIT):
+    """``(row index, photo URL)`` for every photo the fill will try to attach."""
+    wanted = []
+    for index, row in enumerate(rows or []):
+        images = row.get("images") if isinstance(row.get("images"), list) else []
+        urls = [url for url in images
+                if isinstance(url, str) and url.lower().startswith(("http://", "https://"))]
+        for url in urls[:max(0, int(limit))]:
+            wanted.append((index, url))
+    return wanted
+
+
+def plan(rows, attribute=ATTRIBUTE, photos=True):
+    """The work ``fill`` will do, as steps a person can read before starting."""
+    rows = list(rows or [])
+    many = "s" if len(rows) != 1 else ""
+    steps = [
+        {"name": "open", "detail": "open the template in a browser window Alex Collect can type into"},
+        {"name": "variations", "detail": "open Edit variations"},
+        {"name": "attribute", "detail": "name the variation %r" % attribute},
+        {"name": "values", "detail": "enter %d card choice%s (one value each)" % (len(rows), many)},
+        {"name": "grid", "detail": "open the variation combinations"},
+        {"name": "fields", "detail": "fill SKU, price and quantity on each of %d rows (%d fields)"
+         % (len(rows), len(rows) * 3)},
+    ]
+    wanted = photo_plan(rows) if photos else []
+    if wanted:
+        cards = len({index for index, _url in wanted})
+        steps.append({"name": "photos", "detail": "attach up to %d photos to each of %d cards (%d files)"
+                      % (PHOTO_LIMIT, cards, len(wanted))})
+    steps.append({"name": "apply", "detail": "press Apply inside the Edit variations dialog"})
+    return steps
+
+
+def describe(rows, attribute=ATTRIBUTE, photos=True):
+    """The confirmation the builder shows: what will be typed, and what never."""
+    lines = ["Alex Collect will type this into the eBay page in a window it controls:"]
+    lines += ["  - %s" % step["detail"] for step in plan(rows, attribute, photos)]
+    lines += ["",
+              "The window is its own (its own profile folder, so the eBay sign-in "
+              "made there is kept between runs) - sign in to eBay there the first time.",
+              "It never presses List, Publish or Submit - you check the listing "
+              "and publish it yourself."]
+    return "\n".join(lines)
+
+
+def summary(report):
+    """The one-paragraph verdict of a run, for the dialog at the end."""
+    counts = (report or {}).get("counts", {})
+    lines = []
+    if report.get("error"):
+        lines.append("Stopped: %s" % report["error"])
+    else:
+        lines.append("Entered %d card choice%s (%d already there), filled %d of "
+                     "%d fields, attached %d photo%s."
+                     % (counts.get("values", 0), "s" if counts.get("values", 0) != 1 else "",
+                        counts.get("values_skipped", 0),
+                        counts.get("fields", 0), counts.get("fields_wanted", 0),
+                        counts.get("photos", 0),
+                        "s" if counts.get("photos", 0) != 1 else ""))
+    manual = list(report.get("manual") or [])
+    omitted = int(report.get("manual_omitted") or 0)
+    if manual:
+        lines.append("")
+        lines.append("Left for you:")
+        lines += ["  - %s" % item for item in manual[:MANUAL_LIMIT]]
+        if omitted:
+            lines.append("  - ... and %d more, in %s" % (omitted, REPORT_FILE))
+    lines.append("")
+    lines.append("Nothing was published.")
+    return "\n".join(lines)
+
+
+def template_url(settings):
+    """The configured template page, or empty when the setting is blank."""
+    return normalize_web_url(str((settings or {}).get("ebay_variations_template_url") or ""))
+
+
+def profile_dir(base):
+    """The driven browser's own profile, under the app folder."""
+    return Path(base) / PROFILE_NAME
+
+
+def launch_args(executable, profile, port, url):
+    """The command that starts a controllable browser on ``port``.
+
+    Its own profile folder: the seller's normal browser keeps running
+    untouched, and the eBay sign-in made in this window is still there next
+    time.
+    """
+    return [executable,
+            "--remote-debugging-port=%d" % int(port),
+            "--user-data-dir=%s" % profile,
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-default-apps",
+            "--new-window",
+            str(url or "about:blank")]
+
+
+def resolve_executable(settings, explicit=None):
+    """The Chrome-family browser to drive, or a ``CDPError`` that says why not.
+
+    Firefox has no DevTools protocol to speak, so it is named rather than
+    silently swapped: the seller chooses the browser in User Settings.
+    """
+    if explicit:
+        return explicit
+    wanted = str((settings or {}).get("browser_name") or "").strip()
+    if wanted.lower() == "firefox":
+        raise CDPError("Firefox cannot be typed into by this step. Choose Chrome, "
+                       "Edge or Brave in User Settings (browser) and run it again.")
+    if wanted in ("chrome", "edge", "brave"):
+        found = browser_executable(wanted)
+        if found:
+            return found
+    for key in ("edge", "chrome", "brave"):
+        found = browser_executable(key)
+        if found:
+            return found
+    raise CDPError("No Chrome, Edge or Brave was found to open the eBay form with. "
+                   "Install one of them (or choose it in User Settings) and run it again.")
+
+
+def browser_label(executable):
+    """What the driven browser is called in progress lines and reports."""
+    name = os.path.basename(str(executable or "")).lower()
+    if "msedge" in name or name == "edge":
+        return "Microsoft Edge"
+    if "brave" in name:
+        return "Brave"
+    if "chrome" in name:
+        return "Google Chrome"
+    return os.path.basename(str(executable or "")) or "the browser"
+
+
+def free_port():
+    """A port nothing is listening on, asked of the OS rather than guessed."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def probe_devtools(port, timeout=1.0):
+    """The DevTools banner on ``port``, or ``None`` when nothing answers."""
+    if not port:
+        return None
+    try:
+        with urllib.request.urlopen(
+                "http://127.0.0.1:%d/json/version" % int(port), timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def page_targets(port, timeout=3.0):
+    """Every target the browser on ``port`` will let us drive."""
+    try:
+        with urllib.request.urlopen(
+                "http://127.0.0.1:%d/json/list" % int(port), timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+        return [t for t in data if isinstance(t, dict)] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def new_tab(port, url, timeout=5.0):
+    """Open ``url`` as a new tab and return its target.
+
+    Chrome answers PUT for this since version 88; older builds want GET, so
+    both are tried before the failure is called one.
+    """
+    address = "http://127.0.0.1:%d/json/new?%s" % (int(port), urllib.parse.quote(str(url), safe=""))
+    for method in ("PUT", "GET"):
+        try:
+            request = urllib.request.Request(address, method=method)
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                target = json.loads(response.read().decode("utf-8", "replace"))
+            if isinstance(target, dict) and target.get("webSocketDebuggerUrl"):
+                return target
+        except Exception:
+            continue
+    raise CDPError("The browser would not open a new tab for the template page.")
+
+
+def ensure_tab(port, url):
+    """The tab the fill runs in: a listing editor already open, or a new one.
+
+    A page that already looks like a listing or template editor is used as
+    it stands - navigating a seller's own half-filled draft away from itself
+    would lose work - and anything else gets a fresh tab on the template.
+    """
+    pages = [t for t in page_targets(port) if t.get("type") == "page"
+             and t.get("webSocketDebuggerUrl")]
+    for target in pages:
+        address = str(target.get("url") or "")
+        if "ebay." in address and any(word in address for word in
+                                      ("lstng", "listing", "template", "sell")):
+            return target
+    if not url:
+        raise CDPError("No template page to open: set the Variations template URL "
+                       "in User Settings (eBay card set handoff).")
+    return new_tab(port, url)
+
+
+class WebSocket:
+    """A minimal RFC 6455 client - enough for a DevTools socket on localhost.
+
+    Written by hand because the app's dependency list is short on purpose:
+    this needs a handshake, text frames, fragmentation and pongs, and
+    nothing else.
+    """
+
+    def __init__(self, sock, host="127.0.0.1", port=0):
+        self.sock = sock
+        self.host = host
+        self.port = port
+        self.buffer = bytearray()
+
+    @classmethod
+    def connect(cls, url, timeout=10.0):
+        """Open ``ws://host:port/path`` and finish the HTTP upgrade."""
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "ws":
+            raise CDPError("The browser gave an address this program cannot open: %s" % url)
+        host, port = parsed.hostname or "127.0.0.1", parsed.port or 80
+        path = parsed.path + (("?" + parsed.query) if parsed.query else "")
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        try:
+            sock = socket.create_connection((host, port), timeout=timeout)
+            sock.sendall((
+                "GET %s HTTP/1.1\r\n"
+                "Host: %s:%d\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Key: %s\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                "\r\n" % (path, host, port, key)).encode("ascii"))
+            head = bytearray()
+            while b"\r\n\r\n" not in head:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise CDPError("The browser closed the connection during the handshake.")
+                head.extend(chunk)
+                if len(head) > 65536:
+                    raise CDPError("The browser answered the connection with nonsense.")
+        except OSError as exc:
+            raise CDPError("Could not reach the browser's control socket: %s" % exc)
+        raw, rest = bytes(head).split(b"\r\n\r\n", 1)
+        lines = raw.decode("latin-1", "replace").split("\r\n")
+        if " 101" not in lines[0]:
+            raise CDPError("The browser refused the control socket: %s" % lines[0][:120])
+        expected = base64.b64encode(hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode()
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                name, value = line.split(":", 1)
+                headers[name.strip().lower()] = value.strip()
+        if "sec-websocket-accept" in headers and headers["sec-websocket-accept"] != expected:
+            raise CDPError("The browser's control socket did not identify itself correctly.")
+        socket_obj = cls(sock, host, port)
+        socket_obj.buffer.extend(rest)
+        return socket_obj
+
+    def _read(self, size):
+        while len(self.buffer) < size:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise CDPError("The browser closed the connection.")
+            self.buffer.extend(chunk)
+        data = bytes(self.buffer[:size])
+        del self.buffer[:size]
+        return data
+
+    def _frame(self):
+        first, second = self._read(2)
+        fin, opcode = bool(first & 0x80), first & 0x0F
+        masked, size = bool(second & 0x80), second & 0x7F
+        if size == 126:
+            size = struct.unpack("!H", self._read(2))[0]
+        elif size == 127:
+            size = struct.unpack("!Q", self._read(8))[0]
+        mask = self._read(4) if masked else b""
+        payload = self._read(size)
+        if mask:
+            payload = bytes(byte ^ mask[index % 4]
+                            for index, byte in enumerate(payload))
+        return fin, opcode, payload
+
+    def _send(self, payload, opcode=0x1):
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        header = bytearray([0x80 | opcode])
+        size = len(payload)
+        if size < 126:
+            header.append(0x80 | size)
+        elif size < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack("!H", size)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack("!Q", size)
+        mask = os.urandom(4)
+        header += mask
+        header += bytes(byte ^ mask[index % 4]
+                        for index, byte in enumerate(payload))
+        try:
+            self.sock.sendall(bytes(header))
+        except OSError as exc:
+            raise CDPError("Could not send to the browser: %s" % exc)
+
+    def send_text(self, text):
+        self._send(text, 0x1)
+
+    def recv_text(self, timeout=None):
+        """The next whole text message: fragments joined, pongs answered."""
+        if timeout is not None:
+            self.sock.settimeout(timeout)
+        parts = []
+        while True:
+            fin, opcode, payload = self._frame()
+            if opcode == 0x8:
+                raise CDPError("The browser closed the connection.")
+            if opcode == 0x9:                      # ping: answer, keep waiting
+                self._send(payload, 0xA)
+                continue
+            if opcode == 0xA:                      # pong
+                continue
+            if opcode in (0x1, 0x2):
+                parts = [payload]
+            elif opcode == 0x0:
+                parts.append(payload)
+            else:
+                continue
+            if fin:
+                return b"".join(parts).decode("utf-8", "replace")
+
+    def close(self):
+        try:
+            self._send(b"", 0x8)
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+class Connection:
+    """One DevTools target: requests with ids, events kept as they arrive."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.next_id = 0
+        self.events = []
+
+    def call(self, method, params=None, timeout=30.0):
+        self.next_id += 1
+        message_id = self.next_id
+        self.ws.send_text(json.dumps({"id": message_id, "method": method,
+                                      "params": params or {}}))
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise CDPError("The browser did not answer %s in time." % method)
+            try:
+                message = json.loads(self.ws.recv_text(left))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            except TimeoutError:
+                #  The socket ran out its own time; the deadline above is
+                #  what decides whether the wait is over, not this read.
+                continue
+            if not isinstance(message, dict):
+                continue
+            if message.get("id") == message_id:
+                if message.get("error"):
+                    raise CDPError("%s: %s" % (method, message["error"].get("message", "refused")))
+                return message.get("result") or {}
+            if "method" in message:
+                self.events.append(message)
+
+    def wait_event(self, name, timeout=6.0):
+        """The first event called ``name``, waiting for it if it has not come."""
+        deadline = time.monotonic() + timeout
+        while True:
+            for index, message in enumerate(self.events):
+                if message.get("method") == name:
+                    return self.events.pop(index).get("params") or {}
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                message = json.loads(self.ws.recv_text(left))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            except (CDPError, OSError):
+                return None
+            if isinstance(message, dict) and "method" in message:
+                if message.get("method") == name:
+                    return message.get("params") or {}
+                self.events.append(message)
+
+    def evaluate(self, expression, timeout=30.0):
+        """Run ``expression`` in the page and bring its value back."""
+        result = self.call("Runtime.evaluate",
+                           {"expression": expression, "returnByValue": True,
+                            "awaitPromise": True, "userGesture": True},
+                           timeout=timeout)
+        details = result.get("exceptionDetails")
+        if details:
+            text = ((details.get("exception") or {}).get("description")
+                    or details.get("text") or "the page refused the script")
+            raise CDPError("On the eBay page: %s" % squash(text)[:300])
+        return (result.get("result") or {}).get("value")
+
+
+class Session:
+    """One page of the driven browser, spoken to through ``__ac``."""
+
+    def __init__(self, conn, browser="", target=None):
+        self.conn = conn
+        self.browser = browser
+        self.target = target or {}
+
+    def js(self, expression, timeout=40.0):
+        return self.conn.evaluate(expression, timeout=timeout)
+
+    def ac(self, name, *args, timeout=45.0):
+        """Call one function of the page script with JSON-encoded arguments."""
+        call = "__ac.%s(%s)" % (name, ", ".join(json.dumps(arg) for arg in args))
+        return self.js(call, timeout=timeout)
+
+    def ensure_script(self):
+        """Put the page script on the page and configure it.
+
+        A tab that is still loading - or one that navigates between two of
+        our calls - gets a brand-new JavaScript context, and the script goes
+        with the old one. The probe is what notices, so the script is put
+        back before anything else is asked of it; running it twice is
+        harmless, it only redefines ``window.__ac``.
+        """
+        try:
+            present = self.js("typeof __ac === 'object' && __ac !== null", timeout=15.0)
+        except CDPError:
+            present = False
+        if not present:
+            self.js(SCRIPT, timeout=25.0)
+        return self.ac("init", {"allow": list(ALLOW_CLICK),
+                                "forbid": list(FORBIDDEN_CLICK)})
+
+    def set_files(self, files, selector=None, backend_node=None):
+        """Hand downloaded photos to a file input in the page."""
+        params = {"files": [str(path) for path in files]}
+        if selector:
+            params["selector"] = selector
+        elif backend_node is not None:
+            params["backendNodeId"] = int(backend_node)
+        else:
+            raise CDPError("No file input to attach the photos to.")
+        self.conn.call("DOM.setFileInputFiles", params, timeout=60.0)
+
+    def chooser(self, enabled):
+        """Watch for the page opening a file chooser, so we can answer it."""
+        try:
+            self.conn.call("Page.setInterceptFileChooserDialog",
+                           {"enabled": bool(enabled)}, timeout=10.0)
+        except CDPError:
+            pass
+
+    def wait_chooser(self, timeout=6.0):
+        """The file chooser's target node, or ``None`` when none opened."""
+        params = self.conn.wait_event("Page.fileChooserOpened", timeout=timeout)
+        if not params:
+            return None
+        if params.get("backendNodeId") is not None:
+            return params["backendNodeId"]
+        elements = params.get("elements") or []
+        if elements and isinstance(elements[0], dict):
+            if elements[0].get("backendNodeId") is not None:
+                return elements[0]["backendNodeId"]
+            if elements[0].get("nodeId") is not None:
+                return elements[0]["nodeId"]
+        return None
+
+    def snapshot(self):
+        """What the page script can see, for the report of a failed run."""
+        try:
+            return self.ac("snapshot", timeout=15.0)
+        except Exception:
+            return None
+
+
+def open_session(base, settings=None, url="", progress=None, executable=None):
+    """A browser window this program can type into, and a page to type into.
+
+    A window left running from last time is reused (its port is in
+    ``STATE_FILE``); otherwise a fresh one starts with the app's own profile.
+    """
+    say = progress or (lambda _message: None)
+    exe = resolve_executable(settings, executable)
+    label = browser_label(exe)
+    port = None
+    state_path = Path(base) / STATE_FILE
+    try:
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        port = int(saved.get("port") or 0) or None
+    except Exception:
+        port = None
+    if port and not probe_devtools(port):
+        port = None
+    if port:
+        say("Reusing the %s window from last time." % label)
+    else:
+        port = free_port()
+        profile = profile_dir(base)
+        try:
+            profile.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise CDPError("Could not prepare the browser folder: %s" % exc)
+        say("Starting %s with a window Alex Collect can type into…" % label)
+        try:
+            subprocess.Popen(launch_args(exe, profile, port, url), **no_window_kwargs())
+        except OSError as exc:
+            raise CDPError("Could not start %s: %s" % (label, exc))
+        deadline = time.monotonic() + LAUNCH_TIMEOUT
+        while time.monotonic() < deadline:
+            if probe_devtools(port):
+                break
+            time.sleep(0.4)
+        else:
+            raise CDPError(
+                "%s did not open a controllable window. Close the Alex Collect "
+                "eBay browser window from an earlier run (if one is still "
+                "open) and try again." % label)
+        try:
+            state_path.write_text(json.dumps({"port": port}), encoding="utf-8")
+        except OSError:
+            pass
+    target = ensure_tab(port, url)
+    try:
+        conn = Connection(WebSocket.connect(target["webSocketDebuggerUrl"]))
+    except OSError as exc:
+        raise CDPError("Could not attach to %s: %s" % (label, exc))
+    for method in ("Page.enable", "Runtime.enable", "DOM.enable"):
+        conn.call(method, timeout=15.0)
+    return Session(conn, browser=label, target=target)
+
+
+def _download(url, timeout=30):
+    request = urllib.request.Request(url, headers={"User-Agent": "Alex Collect"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.headers.get("Content-Type", ""), response.read()
+
+
+def _prepare(kind, data):
+    """The bytes to attach and their extension; raises when it cannot be one.
+
+    eBay's upload takes JPEG, PNG and GIF as they are. Anything else - webp
+    from the shop's image pipeline, most often - is converted with Pillow,
+    because handing the form a file it will reject is not finishing the job.
+    """
+    kind = str(kind or "").split(";")[0].strip().lower()
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg", data
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png", data
+    if data[:3] == b"GIF":
+        return ".gif", data
+    if kind in ("image/jpeg", "image/jpg") and data[:3] == b"\xff\xd8\xff":
+        return ".jpg", data
+    if kind == "image/png" and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png", data
+    if kind == "image/gif" and data[:3] == b"GIF":
+        return ".gif", data
+    from io import BytesIO
+    try:
+        from PIL import Image
+    except ImportError:
+        raise ValueError("this photo (%s) needs Pillow to be prepared" % (kind or "unknown"))
+    image = Image.open(BytesIO(data))
+    if image.mode not in ("RGB", "L"):
+        image = image.convert("RGB")
+    out = BytesIO()
+    image.save(out, format="JPEG")
+    return ".jpg", out.getvalue()
+
+
+def fetch_photos(wanted, folder, progress=None, get=None):
+    """Download the photos to attach: ``({row index: [paths]}, [problems])``.
+
+    Each file is kept under the row it belongs to, so attaching is one
+    ``setFileInputFiles`` call per card rather than a file picker per photo.
+    """
+    folder = Path(folder)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {}, ["could not make the photo folder: %s" % exc]
+    fetch = get or _download
+    files, problems = {}, []
+    for number, (index, url) in enumerate(wanted, 1):
+        if progress:
+            progress("Downloading photo %d of %d" % (number, len(wanted)))
+        try:
+            kind, data = fetch(url)
+            extension, data = _prepare(kind, data)
+            name = "row%03d-%d%s" % (index + 1, len(files.get(index, [])) + 1, extension)
+            path = folder / name
+            path.write_bytes(data)
+            files.setdefault(index, []).append(path)
+        except Exception as exc:
+            problems.append("%s (%s)" % (url, squash(exc)))
+    return files, problems
+
+
+#: The page script. It defines ``window.__ac`` (and, for the tests, exports
+#: itself to node) and touches nothing until a function is called. Controls
+#: are found by their words; every click goes through ``safeClick``; values
+#: are typed with the native setter so React notices the change.
+SCRIPT = r"""
+(function (root) {
+  "use strict";
+  var cfg = { allow: [], forbid: [] };
+  var allow = [], forbid = [];
+  var state = { scope: null, marks: 0 };
+
+  function build(pattern) { try { return new RegExp(pattern, "i"); } catch (e) { return null; } }
+  function compile() {
+    allow = (cfg.allow || []).map(build).filter(Boolean);
+    forbid = (cfg.forbid || []).map(build).filter(Boolean);
+  }
+  function squash(value) { return String(value == null ? "" : value).replace(/\s+/g, " ").trim(); }
+  function sleep(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+
+  function nameOf(el) {
+    if (!el) return "";
+    var parts = [];
+    if (el.getAttribute) {
+      parts.push(el.getAttribute("aria-label"), el.getAttribute("title"),
+                el.getAttribute("placeholder"), el.getAttribute("alt"));
+    }
+    parts.push(el.textContent, el.value);
+    for (var i = 0; i < parts.length; i++) {
+      var text = squash(parts[i]);
+      if (text) return text;
+    }
+    return "";
+  }
+  function textOf(el) { return squash(el && el.textContent); }
+
+  function visible(el) {
+    if (!el) return false;
+    if (el.nodeType === 1 && el.hidden) return false;
+    if (root.getComputedStyle && el.ownerDocument) {
+      var style = null;
+      try { style = root.getComputedStyle(el); } catch (e) { style = null; }
+      if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+    }
+    return true;
+  }
+  function enabled(el) {
+    if (!el || el.disabled || !visible(el)) return false;
+    var node = el;
+    while (node && node.nodeType === 1) {
+      if (node.hidden) return false;
+      node = node.parentElement;
+    }
+    return true;
+  }
+
+  function allowed(text) {
+    text = squash(text);
+    if (!text) return false;
+    var i;
+    for (i = 0; i < forbid.length; i++) if (forbid[i].test(text)) return false;
+    for (i = 0; i < allow.length; i++) if (allow[i].test(text)) return true;
+    return false;
+  }
+
+  function fire(el, type, init) {
+    if (!el || typeof el.dispatchEvent !== "function") return false;
+    var Ctor = (type === "keydown" || type === "keyup") ?
+      (root.KeyboardEvent || root.Event) : root.Event;
+    if (typeof Ctor !== "function") return false;
+    try { el.dispatchEvent(new Ctor(type, init || { bubbles: true })); return true; }
+    catch (e) { return false; }
+  }
+  function click(el) {
+    if (!el) return { ok: false, reason: "no element to click" };
+    if (typeof el.click !== "function") return { ok: false, reason: "element cannot be clicked" };
+    try { el.click(); } catch (e) { return { ok: false, reason: String(e) }; }
+    return { ok: true, clicked: squash(nameOf(el)).slice(0, 80) };
+  }
+  function safeClick(el) {
+    if (!enabled(el)) return { ok: false, reason: "not available" };
+    var name = nameOf(el);
+    if (!allowed(name)) return { ok: false, reason: "refused: " + squash(name).slice(0, 60) };
+    return click(el);
+  }
+
+  function setNativeValue(el, value) {
+    if (!el) return false;
+    var text = String(value == null ? "" : value);
+    var proto = null;
+    try { proto = el.constructor && el.constructor.prototype; } catch (e) { proto = null; }
+    var descriptor = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    try {
+      if (descriptor && descriptor.set) descriptor.set.call(el, text);
+      else el.value = text;
+    } catch (e) { try { el.value = text; } catch (e2) { return false; } }
+    fire(el, "input");
+    fire(el, "change");
+    return true;
+  }
+  function pressEnter(el) {
+    if (!el || typeof el.dispatchEvent !== "function") return false;
+    var Ctor = root.KeyboardEvent;
+    if (typeof Ctor !== "function") return fire(el, "keydown", { key: "Enter", bubbles: true });
+    ["keydown", "keyup"].forEach(function (type) {
+      var event;
+      try {
+        event = new Ctor(type, { key: "Enter", code: "Enter", bubbles: true, cancelable: true });
+      } catch (e) { return; }
+      try {
+        Object.defineProperty(event, "keyCode", { get: function () { return 13; } });
+        Object.defineProperty(event, "which", { get: function () { return 13; } });
+      } catch (e) { /* the browser keeps its own */ }
+      try { el.dispatchEvent(event); } catch (e) { /* nothing to do */ }
+    });
+    return true;
+  }
+  function blur(el) {
+    if (el && typeof el.blur === "function") { try { el.blur(); } catch (e) { /* no-op */ } }
+    fire(el, "blur");
+  }
+
+  function scopeEl() {
+    if (state.scope && document.contains && document.contains(state.scope)) return state.scope;
+    return document;
+  }
+  function all(selector, where) {
+    try { return Array.prototype.slice.call((where || document).querySelectorAll(selector)); }
+    catch (e) { return []; }
+  }
+  function fieldMeta(el) {
+    if (!el) return "";
+    var bits = [];
+    if (el.getAttribute) {
+      bits.push(el.getAttribute("placeholder"), el.getAttribute("aria-label"),
+                el.getAttribute("name"), el.getAttribute("id"), el.getAttribute("title"));
+    }
+    if (el.id) {
+      var safe = String(el.id).replace(/"/g, "");
+      var label = null;
+      try { label = document.querySelector('label[for="' + safe + '"]'); } catch (e) { label = null; }
+      if (label) bits.push(label.textContent);
+    }
+    return squash(bits.join(" ")).slice(0, 200);
+  }
+  function textInputs(where) {
+    return all("input, textarea", where).filter(function (el) {
+      var type = squash(el.type || "").toLowerCase();
+      if (["checkbox", "radio", "hidden", "file", "submit", "button"].indexOf(type) !== -1) return false;
+      return enabled(el);
+    });
+  }
+
+  var FIELD_PATTERNS = {
+    sku: [/\bsku\b/i, /custom label/i],
+    price: [/\bprice\b/i],
+    quantity: [/\bqty\b/i, /\bquantity\b/i]
+  };
+  function fieldMatches(text, field) {
+    text = squash(text);
+    if (!text) return false;
+    var patterns = FIELD_PATTERNS[field] || [];
+    for (var i = 0; i < patterns.length; i++) if (patterns[i].test(text)) return true;
+    return false;
+  }
+  function headers() {
+    //  ``enabled`` rather than ``visible``: a column header inside a grid
+    //  that is still hidden counts as not-there, and jsdom (like a browser
+    //  that has not laid the table out) does not always say so through
+    //  computed style alone.
+    return all('th, [role="columnheader"]').filter(enabled);
+  }
+  function cellFor(row, field) {
+    var hs = headers(), index = -1, i;
+    for (i = 0; i < hs.length; i++) {
+      if (fieldMatches(nameOf(hs[i]) || textOf(hs[i]), field)) { index = i; break; }
+    }
+    var cells = all("td, [role='cell'], [role='gridcell']", row);
+    if (cells.length && index >= 0) {
+      if (cells.length === hs.length) return cells[index];
+      if (cells.length === hs.length + 1 && index + 1 < cells.length) return cells[index + 1];
+    }
+    for (i = 0; i < cells.length; i++) {
+      var aria = cells[i].getAttribute && (cells[i].getAttribute("aria-label")
+        || cells[i].getAttribute("data-label") || cells[i].getAttribute("title"));
+      if (aria && fieldMatches(aria, field)) return cells[i];
+    }
+    if (cells.length && index >= 0 && index < cells.length) return cells[index];
+    return null;
+  }
+  function rowScope(node) {
+    var el = node, best = null;
+    for (var i = 0; i < 7 && el; i++, el = el.parentElement) {
+      if (!el.parentElement) break;
+      if (el.tagName === "TR" ||
+          (el.getAttribute && (el.getAttribute("role") === "row" ||
+                               el.getAttribute("role") === "listitem"))) return el;
+      var inputs = el.querySelectorAll ?
+        el.querySelectorAll("input, textarea, button, [role='button']").length : 0;
+      if (inputs >= 1 && inputs <= 14) best = el;
+      if (inputs > 14) break;
+    }
+    return best;
+  }
+  function rowFor(wanted) {
+    wanted = squash(wanted);
+    if (!wanted) return null;
+    var exact = all("td, th, span, div, p, li, label, option").filter(function (el) {
+      return textOf(el) === wanted && enabled(el);
+    });
+    var i, scope;
+    for (i = 0; i < exact.length; i++) {
+      scope = rowScope(exact[i]);
+      if (scope && scope.querySelector &&
+          scope.querySelector("input, textarea, button, [role='button']")) return scope;
+    }
+    var rows = all("tr, [role='row'], li").filter(function (el) {
+      return textOf(el).indexOf(wanted) !== -1 && el.querySelector &&
+        el.querySelector("input, textarea, button, [role='button']");
+    });
+    if (rows.length) return rows[0];
+    return exact.length ? rowScope(exact[0]) : null;
+  }
+
+  function containerOf(el) {
+    var node = el;
+    for (var i = 0; i < 8 && node; i++, node = node.parentElement) {
+      if (!node.getAttribute) continue;
+      var role = node.getAttribute("role");
+      if (role === "dialog" || role === "alertdialog") return node;
+      var hint = (node.id || "") + " " + (typeof node.className === "string" ? node.className : "");
+      if (/modal|dialog|popover|drawer|overlay/i.test(hint)) return node;
+    }
+    return null;
+  }
+  function currentDialog() {
+    var dialogs = all('[role="dialog"], [role="alertdialog"], .modal, [class*="modal"]')
+      .filter(visible);
+    return dialogs.length ? dialogs[dialogs.length - 1] : null;
+  }
+  //  The Edit variations dialog opens *after* the click that asked for it, so
+  //  the scope is looked for again whenever a step needs it - by then the
+  //  dialog is there, and everything after it is searched inside that one
+  //  window instead of the whole page.
+  function ensureScope() {
+    if (state.scope && (!document.contains || document.contains(state.scope))) return state.scope;
+    state.scope = currentDialog();
+    return state.scope;
+  }
+  function clickCandidates(match, where) {
+    var pool = all("button, a, [role='button'], [role='tab'], input[type='button'], " +
+                   "input[type='submit'], summary, div, span, li", where);
+    var hits = pool.filter(function (el) {
+      if (!enabled(el)) return false;
+      var name = squash(nameOf(el));
+      if (!name || name.length > 80) return false;
+      if (!match(name)) return false;
+      return allowed(name);
+    });
+    hits.sort(function (a, b) { return textOf(a).length - textOf(b).length; });
+    return hits;
+  }
+
+  function findAttributeNameInput(where) {
+    //  "Variation", "attribute", "name your variation" - and never a bare
+    //  "custom": the listing form's own Custom label (SKU) field would take
+    //  the variation's name if it were enough, and typing it there would be
+    //  typing into the wrong box without a sign of it.
+    var inputs = textInputs(where);
+    for (var i = 0; i < inputs.length; i++) {
+      var meta = fieldMeta(inputs[i]);
+      if (/variation|attribute|name your/i.test(meta) &&
+          !/search|filter|title|sku|custom label|price|qty|quantity|description/i.test(meta)) {
+        return inputs[i];
+      }
+    }
+    return null;
+  }
+  function findAddButton(where) {
+    var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']", where);
+    var hits = pool.filter(function (el) {
+      return enabled(el) && /^add\b/i.test(squash(nameOf(el))) && allowed(nameOf(el));
+    });
+    hits.sort(function (a, b) { return textOf(a).length - textOf(b).length; });
+    return hits[0] || null;
+  }
+  function patternedValueInput(where) {
+    //  A box that says what it wants: "Add a value", "Enter a value",
+    //  "Type an option". Only the wording that names a value counts - an
+    //  empty field somewhere else on the form is not the value box, and
+    //  typing a card's name into it would be a mistake with no alarm.
+    var inputs = textInputs(where), meta;
+    for (var i = 0; i < inputs.length; i++) {
+      meta = fieldMeta(inputs[i]);
+      if (/(add|enter|type|new|another|choose).*(value|option|choice)|^(value|option)s?$/i.test(meta) &&
+          !/search|filter|title|sku|price|qty|quantity|description/i.test(meta)) return inputs[i];
+    }
+    return null;
+  }
+  function findValueInput(where) {
+    where = where || scopeEl();
+    var direct = patternedValueInput(where);
+    if (direct) return direct;
+    var inputs = textInputs(where), i, el, meta;
+    var add = findAddButton(where);
+    if (add) {
+      var host = add.parentElement;
+      for (var up = 0; up < 3 && host; up++, host = host.parentElement) {
+        var inner = textInputs(host);
+        for (i = 0; i < inner.length; i++) {
+          meta = fieldMeta(inner[i]);
+          if (!/search|filter|title|sku|price|qty|quantity|description/i.test(meta)) return inner[i];
+        }
+      }
+    }
+    //  The last resort - any empty field with nothing in its way - only
+    //  runs inside the editor this program opened. On the whole page it
+    //  could be the title box.
+    if (!state.scope) return null;
+    for (i = 0; i < inputs.length; i++) {
+      el = inputs[i];
+      meta = fieldMeta(el);
+      if (!el.value && !/search|filter|title|sku|price|qty|quantity|description|note|comment/i.test(meta)) {
+        return el;
+      }
+    }
+    return null;
+  }
+  function hasValue(wanted) {
+    wanted = squash(wanted).toLowerCase();
+    if (!wanted) return false;
+    var pool = all("li, span, div, option, td, th, [role='option'], [role='listitem'], button",
+                   scopeEl());
+    for (var i = 0; i < pool.length && i < 1500; i++) {
+      if (squash(pool[i].textContent).toLowerCase() === wanted) return true;
+    }
+    return false;
+  }
+  function gridPresent(sample) {
+    var hs = headers(), price = false, quantity = false;
+    for (var i = 0; i < hs.length; i++) {
+      if (fieldMatches(textOf(hs[i]), "price")) price = true;
+      if (fieldMatches(textOf(hs[i]), "quantity")) quantity = true;
+    }
+    if (!(price && quantity)) return false;
+    return sample ? !!rowFor(sample) : true;
+  }
+  async function waitFor(make, ms) {
+    var until = Date.now() + ms;
+    for (;;) {
+      var value = make();
+      if (value) return value;
+      if (Date.now() > until) return null;
+      await sleep(80);
+    }
+  }
+
+  function openVariations() {
+    var hits = clickCandidates(function (name) { return /variation/i.test(name); });
+    if (!hits.length) return { ok: false, reason: "no variations control is visible yet" };
+    var result = safeClick(hits[0]);
+    if (!result.ok) return result;
+    state.scope = containerOf(hits[0]) || state.scope;
+    return { ok: true, clicked: result.clicked, scope: !!state.scope };
+  }
+  function inVariations() {
+    //  Two tells, both strict: a dialog has opened, or the value box with
+    //  its own wording is on the page. The variation *name* field is not
+    //  one of them - searched across the whole page it matches fields that
+    //  have nothing to do with variations, and the run would start typing
+    //  into them.
+    if (ensureScope()) return true;
+    return !!patternedValueInput(document);
+  }
+  function setAttributeName(name) {
+    name = squash(name);
+    var scope = ensureScope() || scopeEl(), i, o;
+    var selects = all("select", scope).filter(enabled);
+    for (i = 0; i < selects.length; i++) {
+      var options = Array.prototype.slice.call(selects[i].options || []);
+      for (o = 0; o < options.length; o++) {
+        if (squash(options[o].text).toLowerCase() === name.toLowerCase()) {
+          setNativeValue(selects[i], options[o].value);
+          fire(selects[i], "change");
+          return { ok: true, strategy: "picked from the list" };
+        }
+      }
+    }
+    var input = findAttributeNameInput(scope);
+    if (input) {
+      setNativeValue(input, name);
+      blur(input);
+      return { ok: true, strategy: "typed into the name field" };
+    }
+    var custom = clickCandidates(function (n) { return /custom|your own|create/i.test(n); }, scope);
+    if (custom.length) {
+      var clicked = safeClick(custom[0]);
+      if (clicked.ok) {
+        var again = findAttributeNameInput(scopeEl());
+        if (again) {
+          setNativeValue(again, name);
+          blur(again);
+          return { ok: true, strategy: "custom variation" };
+        }
+      }
+    }
+    return { ok: false, reason: "no variation name field found" };
+  }
+  async function addValue(value) {
+    value = squash(value);
+    if (!value) return { ok: false, reason: "empty card choice" };
+    ensureScope();
+    if (hasValue(value)) return { ok: true, skipped: true };
+    var input = findValueInput();
+    if (!input) return { ok: false, reason: "no value box in the variations editor" };
+    setNativeValue(input, value);
+    pressEnter(input);
+    await sleep(90);
+    if (hasValue(value)) return { ok: true, strategy: "typed" };
+    var add = findAddButton(scopeEl());
+    if (add) {
+      var clicked = safeClick(add);
+      if (clicked.ok) await sleep(130);
+    }
+    if (hasValue(value)) return { ok: true, strategy: "add button" };
+    blur(input);
+    await sleep(90);
+    if (hasValue(value)) return { ok: true, strategy: "blur" };
+    return { ok: false, reason: "the editor did not accept the card choice" };
+  }
+  async function toGrid(sample) {
+    if (gridPresent(sample)) return { ok: true, strategy: "already open", action: "none" };
+    if (!ensureScope()) return { ok: false, reason: "the editor was not identified, so nothing was pressed" };
+    var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
+                   scopeEl());
+    //  Advance the dialog in the order a person would: continue or next
+    //  first, and Apply only when the dialog has nothing gentler - Apply is
+    //  also the button that *commits* the variations, so the runner is told
+    //  which one it was and does not press it twice.
+    var steps = [
+      { action: "continue", pattern: /^continue\b/i },
+      { action: "next", pattern: /^next$/i },
+      { action: "done", pattern: /^done$/i },
+      { action: "apply", pattern: /^apply$/i }
+    ];
+    for (var i = 0; i < steps.length; i++) {
+      var want = steps[i];
+      var hits = pool.filter(function (el) {
+        if (!enabled(el)) return false;
+        var name = squash(nameOf(el));
+        return want.pattern.test(name) && allowed(name);
+      });
+      if (!hits.length) continue;
+      var result = safeClick(hits[0]);
+      if (!result.ok) return result;
+      state.scope = containerOf(hits[0]) || state.scope;
+      return { ok: true, clicked: result.clicked, action: want.action };
+    }
+    return { ok: false, reason: "no continue or apply control in the editor" };
+  }
+  function fieldInput(row, field) {
+    var cell = cellFor(row, field);
+    if (cell) {
+      var inner = textInputs(cell);
+      if (inner.length) return inner[0];
+    }
+    var inputs = textInputs(row);
+    for (var i = 0; i < inputs.length; i++) {
+      if (fieldMatches(fieldMeta(inputs[i]), field)) return inputs[i];
+    }
+    return null;
+  }
+  function dialogInput(field) {
+    var active = document.activeElement;
+    if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+      var meta = fieldMeta(active);
+      if (!meta || fieldMatches(meta, field)) return active;
+    }
+    var dialogs = all('[role="dialog"], .modal, [class*="modal"]');
+    for (var i = 0; i < dialogs.length; i++) {
+      var inputs = textInputs(dialogs[i]);
+      for (var j = 0; j < inputs.length; j++) {
+        if (fieldMatches(fieldMeta(inputs[j]), field)) return inputs[j];
+      }
+    }
+    return null;
+  }
+  async function setCell(wanted, field, value) {
+    wanted = squash(wanted);
+    value = squash(value);
+    var row = rowFor(wanted);
+    if (!row) return { ok: false, reason: "no row for " + wanted.slice(0, 40) };
+    var input = fieldInput(row, field);
+    if (input) {
+      if (squash(input.value) === value) return { ok: true, strategy: "already filled" };
+      setNativeValue(input, value);
+      blur(input);
+      await sleep(70);
+      if (squash(input.value) === value) return { ok: true, strategy: "typed into the field" };
+      return { ok: false, reason: "the " + field + " field did not keep the value" };
+    }
+    var cell = cellFor(row, field);
+    if (!cell) return { ok: false, reason: "no " + field + " cell on the row" };
+    if (value && textOf(cell) === value) return { ok: true, strategy: "already filled" };
+    var attempts = [cell];
+    var control = all("button, [role='button'], a", cell)[0];
+    if (control) {
+      var name = nameOf(control);
+      if (!name || allowed(name)) attempts.push(control);
+    }
+    var opened = null;
+    for (var step = 0; step < attempts.length && !opened; step++) {
+      var clicked = click(attempts[step]);
+      if (!clicked.ok) continue;
+      opened = await waitFor(function () { return fieldInput(row, field); }, 1300);
+      if (!opened) opened = await waitFor(function () { return dialogInput(field); }, 400);
+    }
+    if (!opened) return { ok: false, reason: "the " + field + " cell did not open an input" };
+    setNativeValue(opened, value);
+    pressEnter(opened);
+    await sleep(90);
+    var after = cellFor(row, field);
+    if (after && textOf(after) === value) return { ok: true, strategy: "typed into the cell" };
+    blur(opened);
+    await sleep(120);
+    after = cellFor(row, field);
+    if (after && textOf(after) === value) return { ok: true, strategy: "typed into the cell" };
+    if (squash(opened.value) === value) return { ok: true, strategy: "typed, still in the edit box" };
+    return { ok: false, reason: "the " + field + " cell did not take the value" };
+  }
+  function mark(el) {
+    if (!el || !el.setAttribute) return "";
+    state.marks += 1;
+    var key = "ac" + state.marks;
+    el.setAttribute("data-ac-mark", key);
+    return '[data-ac-mark="' + key + '"]';
+  }
+  function fileInput(wanted) {
+    var row = rowFor(wanted);
+    if (!row) return "";
+    var input = row.querySelector('input[type="file"]');
+    return input ? mark(input) : "";
+  }
+  function photoButton(wanted) {
+    var row = rowFor(wanted);
+    if (!row) return "";
+    var pool = all("button, [role='button'], a, label", row);
+    for (var i = 0; i < pool.length; i++) {
+      if (/(photo|picture|image|upload|media)/i.test(squash(nameOf(pool[i])))) return mark(pool[i]);
+    }
+    var hs = headers(), index = -1;
+    for (i = 0; i < hs.length; i++) {
+      if (/photo|picture|image/i.test(textOf(hs[i]))) { index = i; break; }
+    }
+    var cells = all("td, [role='cell'], [role='gridcell']", row);
+    if (index >= 0 && index < cells.length) return mark(cells[index]);
+    return "";
+  }
+  function anyFileInput() {
+    var dialogs = all('[role="dialog"], .modal, [class*="modal"]');
+    for (var i = 0; i < dialogs.length; i++) {
+      var found = dialogs[i].querySelector('input[type="file"]');
+      if (found) return mark(found);
+    }
+    var allInputs = all('input[type="file"]');
+    for (i = 0; i < allInputs.length; i++) {
+      if (visible(allInputs[i])) return mark(allInputs[i]);
+    }
+    return "";
+  }
+  function clickSelector(selector) {
+    var el = null;
+    try { el = document.querySelector(selector); } catch (e) { el = null; }
+    if (!el) return { ok: false, reason: "the photo control is not on the page" };
+    return click(el);
+  }
+  function commit() {
+    if (!ensureScope()) return { ok: false, reason: "the editor was not identified, so nothing was pressed" };
+    var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
+                   scopeEl());
+    var hits = pool.filter(function (el) {
+      if (!enabled(el)) return false;
+      var name = squash(nameOf(el));
+      return /^(apply|done|save and close)$/i.test(name) && allowed(name);
+    });
+    if (!hits.length) return { ok: false, reason: "no Apply control in the editor" };
+    return safeClick(hits[hits.length - 1]);
+  }
+  function snapshot() {
+    var out = { url: "", controls: [] };
+    try { out.url = String(root.location && root.location.href || ""); } catch (e) { out.url = ""; }
+    var pool = all("button, a, [role='button'], input, textarea, select, th, [role='columnheader']");
+    for (var i = 0; i < pool.length && out.controls.length < 300; i++) {
+      var el = pool[i];
+      if (!visible(el)) continue;
+      out.controls.push({
+        tag: el.tagName || "",
+        text: textOf(el).slice(0, 60),
+        aria: squash(el.getAttribute && el.getAttribute("aria-label")).slice(0, 60),
+        ph: squash(el.getAttribute && el.getAttribute("placeholder")).slice(0, 60),
+        type: squash(el.type || "")
+      });
+    }
+    out.dialogs = all('[role="dialog"], .modal').length;
+    return out;
+  }
+
+  var api = {
+    init: function (options) {
+      cfg = options || { allow: [], forbid: [] };
+      compile();
+      state.scope = null;
+      state.marks = 0;
+      return true;
+    },
+    ready: function () {
+      var body = document.body;
+      return { ready: !!(body && body.querySelectorAll &&
+                         body.querySelectorAll("button, input, select, a").length > 0),
+               url: String(root.location && root.location.href || "") };
+    },
+    openVariations: openVariations,
+    inVariations: inVariations,
+    gridReady: function (sample) { return gridPresent(sample); },
+    setAttributeName: setAttributeName,
+    addValue: addValue,
+    toGrid: toGrid,
+    setCell: setCell,
+    fileInput: fileInput,
+    photoButton: photoButton,
+    anyFileInput: anyFileInput,
+    clickSelector: clickSelector,
+    commit: commit,
+    snapshot: snapshot,
+    _helpers: {
+      allowed: allowed,
+      nameOf: nameOf,
+      textOf: textOf,
+      squash: squash,
+      safeClick: safeClick,
+      click: click,
+      setNativeValue: setNativeValue,
+      fieldMatches: fieldMatches,
+      rowFor: rowFor
+    }
+  };
+
+  if (root && typeof root === "object") root.__ac = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+})(typeof window !== "undefined" ? window :
+   (typeof globalThis !== "undefined" ? globalThis : this));
+"""
+
+
+def new_report(settings=None):
+    """An empty run report: the shape every path fills in and returns."""
+    return {"ok": False, "error": "", "browser": "", "template": template_url(settings),
+            "attribute": ATTRIBUTE, "steps": [], "manual": [], "manual_omitted": 0,
+            "counts": {"values": 0, "values_skipped": 0, "values_failed": 0,
+                       "fields": 0, "fields_wanted": 0, "fields_failed": 0,
+                       "photos": 0, "photos_failed": 0},
+            "snapshot": None}
+
+
+def _step(report, name, ok, detail="", progress=None):
+    report["steps"].append({"name": name, "ok": bool(ok), "detail": squash(detail)})
+    if progress:
+        progress("%s%s" % (name.capitalize(), (": " + squash(detail)) if detail else ""))
+
+
+def _manual(report, text):
+    """Record something left for the seller, keeping the dialog readable."""
+    text = squash(text)
+    if not text:
+        return
+    if len(report["manual"]) < MANUAL_LIMIT:
+        report["manual"].append(text)
+    else:
+        report["manual_omitted"] += 1
+
+
+def _save_report(report, base):
+    try:
+        path = Path(base) / REPORT_FILE
+        path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        return str(path)
+    except OSError:
+        return ""
+
+
+def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=None,
+         executable=None, session=None, sleep=time.sleep, get=None):
+    """Type ``rows`` into eBay's Edit variations form; return the run's report.
+
+    Never raises: a browser that will not start, a page that will not load
+    and a dialog that has changed shape all come back as a report with the
+    error in it, the steps that finished before it, and the list of what is
+    left for a person. The browser window stays open at the end, because the
+    listing is the seller's to look at.
+    """
+    say = progress or (lambda _message: None)
+    rows = list(rows or [])
+    report = new_report(settings)
+    report["counts"]["fields_wanted"] = len(rows) * 3
+    session_error = None
+    try:
+        check_rows(rows)
+    except ValueError as exc:
+        report["error"] = str(exc)
+        _step(report, "check", False, str(exc), say)
+        _save_report(report, base)
+        return report
+
+    try:
+        if session is None:
+            url = report["template"]
+            if not url:
+                raise CDPError("The Variations template URL is not set. Add it "
+                               "in User Settings (eBay card set handoff) - that "
+                               "is the page these card choices are typed into.")
+            say("Opening a window Alex Collect can type into…")
+            session = open_session(base, settings, url, progress=say, executable=executable)
+        report["browser"] = getattr(session, "browser", "") or ""
+        _step(report, "open", True, report["browser"] or "browser", say)
+
+        ready = None
+        last_problem, repeats = "", 0
+        for attempt in range(READY_TRIES):
+            #  The script is (re)installed every attempt: a page that is
+            #  still loading replaces the context it was given, and the
+            #  first real navigation would take ``__ac`` with it.
+            try:
+                session.ensure_script()
+                ready = session.ac("ready", timeout=15.0)
+                last_problem, repeats = "", 0
+            except Exception as exc:
+                ready = None
+                problem = squash(exc)
+                repeats = repeats + 1 if problem == last_problem else 0
+                last_problem = problem
+                #  A connection that has gone away answers the same way
+                #  every time: retrying it for a minute helps nobody, and
+                #  its own words are what the report should carry.
+                if repeats >= 5:
+                    break
+            if isinstance(ready, dict) and ready.get("ready"):
+                break
+            if attempt % 4 == 0:
+                say("Waiting for the eBay listing form to load…")
+            sleep(READY_INTERVAL)
+        if not (isinstance(ready, dict) and ready.get("ready")):
+            raise CDPError("the eBay page did not finish loading - open the "
+                           "template yourself and run Fill again"
+                           + (": %s" % last_problem if last_problem else ""))
+        _step(report, "wait", True, "", say)
+
+        #  One more installation before the page is touched: a redirect
+        #  after the load event would have taken the script with it.
+        session.ensure_script()
+
+        opened = False
+        for attempt in range(OPEN_TRIES):
+            try:
+                if session.ac("inVariations", timeout=15.0):
+                    opened = True
+                    break
+            except Exception:
+                pass
+            if attempt % 4 == 0:
+                say("Looking for Edit variations on the page…")
+            clicked = {}
+            try:
+                clicked = session.ac("openVariations", timeout=15.0) or {}
+            except Exception:
+                #  The page may have navigated and taken the script with it:
+                #  put it back and let the next attempt ask again.
+                try:
+                    session.ensure_script()
+                except Exception:
+                    pass
+            #  A click that worked gets a moment before anything is clicked
+            #  again: a dialog that is on its way in must not be toggled shut
+            #  by the next attempt.
+            sleep(OPEN_INTERVAL if not clicked.get("ok") else 0.4)
+        if not opened:
+            try:
+                opened = bool(session.ac("inVariations", timeout=15.0))
+            except Exception:
+                opened = False
+        if not opened:
+            raise CDPError("Edit variations could not be found on the page - "
+                           "open it by hand and run Fill again")
+        _step(report, "variations", True, "", say)
+
+        answer = session.ac("setAttributeName", attribute, timeout=30.0) or {}
+        if not answer.get("ok"):
+            raise CDPError("the variation could not be named (%s). Name it %r in "
+                           "the dialog yourself, then run Fill again - the card "
+                           "choices were not entered."
+                           % (answer.get("reason") or "no field found", attribute))
+        _step(report, "attribute", True, answer.get("strategy", ""), say)
+
+        for number, row in enumerate(rows, 1):
+            label = squash(row.get("label"))
+            say("Card choice %d of %d: %s" % (number, len(rows), label))
+            try:
+                answer = session.ac("addValue", label, timeout=60.0) or {}
+            except Exception as exc:
+                answer = {"ok": False, "reason": squash(exc)}
+            if answer.get("ok"):
+                if answer.get("skipped"):
+                    report["counts"]["values_skipped"] += 1
+                else:
+                    report["counts"]["values"] += 1
+            else:
+                report["counts"]["values_failed"] += 1
+                _manual(report, "Card choice %s was not entered: %s"
+                        % (label, answer.get("reason") or "the editor refused it"))
+        values_ok = report["counts"]["values_failed"] == 0
+        _step(report, "values", values_ok,
+              "%d entered, %d already there, %d failed"
+              % (report["counts"]["values"], report["counts"]["values_skipped"],
+                 report["counts"]["values_failed"]), say)
+        if not (report["counts"]["values"] or report["counts"]["values_skipped"]):
+            raise CDPError("no card choices were entered - check the variations "
+                           "dialog on screen and run Fill again")
+
+        sample = squash(rows[0].get("label"))
+        answer = session.ac("toGrid", sample, timeout=30.0) or {}
+        if not answer.get("ok"):
+            raise CDPError("the variation combinations did not open (%s)"
+                           % (answer.get("reason") or "no control found"))
+        #  A dialog that was advanced with Apply or Done has already saved
+        #  the variations: pressing Apply again at the end would be pressing
+        #  a button that is no longer there.
+        committed = answer.get("action") in ("apply", "done")
+        #  The combinations can take a moment to build after the click; wait
+        #  for the grid itself rather than assuming the click was enough.
+        grid_ready = False
+        for _attempt in range(10):
+            try:
+                if session.ac("gridReady", sample, timeout=15.0):
+                    grid_ready = True
+                    break
+            except Exception:
+                pass
+            sleep(0.5)
+        if not grid_ready:
+            raise CDPError("the variation combinations did not appear on the page")
+        _step(report, "grid", True, answer.get("strategy") or answer.get("clicked", ""), say)
+
+        for number, row in enumerate(rows, 1):
+            label = squash(row.get("label"))
+            say("Row %d of %d: %s" % (number, len(rows), label))
+            for field, key in (("sku", "sku"), ("price", "price"), ("quantity", "quantity")):
+                value = squash(row.get(key))
+                if not value:
+                    report["counts"]["fields_failed"] += 1
+                    _manual(report, "%s: no %s to enter" % (label, field))
+                    continue
+                try:
+                    answer = session.ac("setCell", label, field, value, timeout=60.0) or {}
+                except Exception as exc:
+                    answer = {"ok": False, "reason": squash(exc)}
+                if answer.get("ok"):
+                    report["counts"]["fields"] += 1
+                else:
+                    report["counts"]["fields_failed"] += 1
+                    _manual(report, "%s: %s was not filled (%s)"
+                            % (label, field, answer.get("reason") or "the cell refused it"))
+        _step(report, "fields", report["counts"]["fields_failed"] == 0,
+              "%d of %d filled" % (report["counts"]["fields"],
+                                   report["counts"]["fields_wanted"]), say)
+
+        if photos:
+            wanted = photo_plan(rows)
+            if wanted:
+                folder = Path(base) / PHOTO_DIR
+                files, problems = fetch_photos(wanted, folder, progress=say, get=get)
+                for problem in problems:
+                    _manual(report, "Photo could not be downloaded: %s" % problem)
+                for index in sorted(files):
+                    paths = files[index]
+                    label = squash(rows[index].get("label"))
+                    say("Photos for %s" % label)
+                    attached = False
+                    try:
+                        selector = session.ac("fileInput", label, timeout=20.0)
+                        if selector:
+                            session.set_files(selector=selector, files=paths)
+                            attached = True
+                    except Exception:
+                        attached = False
+                    if not attached:
+                        try:
+                            button = session.ac("photoButton", label, timeout=20.0)
+                        except Exception:
+                            button = ""
+                        if button:
+                            session.chooser(True)
+                            try:
+                                session.ac("clickSelector", button, timeout=20.0)
+                                node = session.wait_chooser(timeout=6.0)
+                                if node is not None:
+                                    session.set_files(backend_node=node, files=paths)
+                                    attached = True
+                                else:
+                                    selector = session.ac("anyFileInput", timeout=15.0)
+                                    if selector:
+                                        session.set_files(selector=selector, files=paths)
+                                        attached = True
+                            except Exception:
+                                attached = False
+                            finally:
+                                session.chooser(False)
+                    if attached:
+                        report["counts"]["photos"] += len(paths)
+                    else:
+                        report["counts"]["photos_failed"] += len(paths)
+                        for url in [u for i, u in wanted if i == index]:
+                            _manual(report, "Photo for %s: upload it yourself (%s)"
+                                    % (label, url))
+            _step(report, "photos", report["counts"]["photos_failed"] == 0,
+                  "%d attached, %d left for you" % (report["counts"]["photos"],
+                                                    report["counts"]["photos_failed"]), say)
+        else:
+            _step(report, "photos", True, "skipped", say)
+
+        if committed:
+            _step(report, "apply", True, "saved when the combinations opened", say)
+        else:
+            answer = session.ac("commit", timeout=30.0) or {}
+            if answer.get("ok"):
+                _step(report, "apply", True, answer.get("clicked", ""), say)
+            else:
+                _step(report, "apply", False, answer.get("reason") or "", say)
+                _manual(report, "Press Apply in the Edit variations dialog yourself - "
+                                "the grid may not keep the values without it")
+
+        #  "ok" means one thing: nothing is left for the seller to do. Every
+        #  path that leaves work behind records it in ``manual`` first, so the
+        #  two can never disagree.
+        report["ok"] = not report["error"] and not report["manual"]
+    except Exception as exc:                       # CDPError and anything else
+        report["error"] = squash(exc) or exc.__class__.__name__
+        _step(report, "stopped", False, report["error"], say)
+        session_error = exc
+    if session is not None and session_error is not None:
+        snapshot = None
+        try:
+            snapshot = session.snapshot()
+        except Exception:
+            snapshot = None
+        if snapshot:
+            report["snapshot"] = snapshot
+    _save_report(report, base)
+    return report
