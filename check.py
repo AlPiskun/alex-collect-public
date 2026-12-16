@@ -46,6 +46,7 @@ ORDER = [
     "test-ebay-quicklist.py",
     "test-ebay-fill.py",
     "test-ebay-card-set.py",
+    "test-ebay-autofill.py",
     "test-ebay-skip.py",
     "test-pipeline-output-organization.py",
     "test-category-plan.py",

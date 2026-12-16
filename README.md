@@ -1,4 +1,4 @@
-# Alex Collect 3.61
+# Alex Collect 3.62
 
 Alex Collect is a local desktop control panel for organizing a small trading-card selling workflow. It brings together the card pipeline, WooCommerce order inputs, customer quotes, a sale checklist, photo utilities, and optional plugins.
 
@@ -113,6 +113,7 @@ python test-facebook-delivery.py
 python test-ebay-quicklist.py
 python test-ebay-fill.py
 python test-ebay-card-set.py
+python test-ebay-autofill.py
 python test-ebay-skip.py
 python test-pipeline-output-organization.py
 python test-category-plan.py
@@ -207,8 +208,9 @@ The selected card list is numbered and updates when cards are removed. Edit
 each card choice, CAD price, and quantity.
 An in-stock product with untracked quantity is shown as unknown: check it
 before entering a quantity. Enter a shared listing title, then create an HTML
-handoff page. The description remains in your eBay draft or template; manually
-enter the individual variations and photos there. The optional JSON draft can be saved and reopened locally; it is
+handoff page. The description remains in your eBay draft or template; enter
+the individual variations and photos there by hand, or let **Fill the eBay
+form for me…** type them (below). The optional JSON draft can be saved and reopened locally; it is
 a snapshot, so recheck stock and prices before listing. Nothing is uploaded,
 published, or synchronized, and the draft is not an eBay listing template.
 
@@ -220,6 +222,39 @@ also opens the configured **Variations template URL** (User Settings → eBay
 card set handoff), unless the setting is blank. The supplied link opens eBay's
 template editor, which is not necessarily a new listing. Review and submit
 manually; opening or editing the template does not publish a listing.
+
+**Fill the eBay form for me…** does that typing. It opens the template in a
+browser window of its own - Chrome, Edge or Brave, found the way the rest of
+the app finds a browser, started with its own profile folder under the app
+folder (`ebay-browser-profile/`) so the eBay sign-in made there is still
+there next time and the seller's normal browser is never touched - and types
+the card set into **Edit variations**: the variation named *Card choice* -
+or the attribute the template already has, when it has one - one value per
+card, then SKU, price and quantity on every row, and up to two
+photos per card downloaded and attached to that card's own row. Controls
+are found by what they say rather than by class names, and every click
+passes one rule: the control's words must allow it (edit, add, continue,
+apply) and must not refuse it - `List`, `Publish`, `Submit`, `Review` and
+`Schedule` are refused by name, so the run cannot publish a listing even
+when the page offers one. It ends at Apply inside the dialog, which only
+puts the variations into the listing form; checking the listing and
+pressing List stay the seller's own last steps. Every run reports what it
+entered and what it could not, leaves a **left for you** list (a cell the
+page would not open, a photo with nowhere to go), and saves the same report
+as `ebay-autofill-report.json` beside the app - with a snapshot of the
+controls the page showed when a step fails, which is what the next fix is
+written from. Every run also appends its full trace - every browser call,
+in order, and what the page answered - to `ebay-autofill.log` beside the
+app, so a run that changed nothing can be read instead of guessed at. The downloaded photos are kept in `ebay-autofill-photos/`
+beside the app, so one that could not be attached is still on disk to
+upload by hand. A step that fails says what to do by hand rather than
+carrying on: if the variation cannot be named, nothing is typed after it,
+and a run never raises into the window - a browser that will not start, a
+page that will not load and a dialog that has changed shape all come back
+as a report. Firefox has no protocol to drive, so the step says so and
+names Chrome, Edge or Brave instead; the handoff page, its click-to-copy
+fields and the JSON draft keep working exactly as before for anyone who
+would rather type it themselves.
 
 The handoff itself is free and uses no eBay API. eBay supports variations only
 in eligible categories; confirm the category and seller eligibility in eBay

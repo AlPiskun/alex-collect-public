@@ -8,6 +8,7 @@ import threading
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+import ebay_autofill
 import ebay_fill
 from sale_inputs import woo_get
 from user_settings import normalize_web_url, read_woo_credentials
@@ -182,7 +183,7 @@ def render(title, text, rows, settings=None):
             if template else '<p>No variations template URL is set in User Settings.</p>')
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Card set handoff</title>
 <style>body{font:15px/1.5 system-ui,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#172033;background:#eef2f7}article{background:white;border:1px solid #d7dfeb;border-radius:12px;padding:20px;margin:18px 0}.note{background:#fff3d5;padding:14px}.snippets,.images{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}.snippet{font:13px/1.4 monospace;text-align:left;background:#f5f8fc;border:1px solid #cdd8e6;border-radius:8px;padding:9px;cursor:grab;max-width:100%%;overflow-wrap:anywhere}.image{display:flex;flex-direction:column;max-width:280px;gap:5px}.image img{max-width:260px;max-height:190px;object-fit:contain}.template{display:inline-block;background:#e53238;color:white;padding:10px;border-radius:8px}textarea{width:100%%;box-sizing:border-box}a{color:#176b70}</style></head><body>
-<h1>eBay card set handoff</h1><p class="note">Nothing is published or synced. In eBay, choose an eligible fixed-price category and create a Card choice for each row. Confirm stock, prices, photos, shipping and returns before publishing. The template link may open the template editor, not a new listing.</p>
+<h1>eBay card set handoff</h1><p class="note">Nothing is published or synced. In eBay, choose an eligible fixed-price category and create a Card choice for each row - or use <b>Fill the eBay form for me…</b> in the builder, which types these card choices, SKUs, prices, quantities and photos into the Edit variations form itself and still publishes nothing. Confirm stock, prices, photos, shipping and returns before publishing. The template link may open the template editor, not a new listing.</p>
 <p>Click a field to copy it or drag it to an eBay field. Images can be dragged where supported; some eBay upload controls require a local file. If so, open the photo and save it to your computer, then upload it. Image URL buttons copy links, not image files.</p>%s
 <h2>Listing title</h2>%s
 <h2>Card choices</h2><p>The table of cards is not a buyer-selectable variation; create each variation in eBay.</p>%s
@@ -374,7 +375,60 @@ def open_builder(parent, app, base, open_path):
                 messagebox.showwarning('Handoff saved',
                     'Saved to %s.\n\n%s' % (path, '\n'.join(errors)), parent=win)
 
+    def autofill():
+        """Type this card set into the template's Edit variations form.
+
+        The rows are copied before the thread starts, so removing a card
+        while the browser is typing cannot change what is being typed, and
+        the button stays down until the run reports back.
+        """
+        try:
+            validate(title.get(), state['rows'])
+        except ValueError as exc:
+            messagebox.showerror('Fill the eBay form', str(exc), parent=win); return
+        if not template_url(app.settings):
+            messagebox.showwarning('Fill the eBay form',
+                'Set the Variations template URL in User Settings (eBay card set '
+                'handoff) first - that is the page these card choices are typed into.',
+                parent=win); return
+        rows = [dict(row) for row in state['rows']]
+        if not messagebox.askokcancel('Fill the eBay form',
+                                      ebay_autofill.describe(rows), parent=win):
+            return
+        fill_button.configure(state='disabled')
+        messages = queue.Queue()
+        def work():
+            try:
+                report = ebay_autofill.fill(
+                    rows, base, settings=app.settings,
+                    progress=lambda line: messages.put(('progress', line)))
+                messages.put(('done', report, ''))
+            except Exception as exc:      # fill() promises not to raise; belt and braces
+                messages.put(('done', None, str(exc)))
+        threading.Thread(target=work, daemon=True).start()
+        def poll():
+            if not win.winfo_exists(): return
+            try: kind, payload, error = messages.get_nowait()
+            except queue.Empty:
+                win.after(150, poll); return
+            if kind == 'progress':
+                status.set(str(payload)); win.after(1, poll); return
+            fill_button.configure(state='normal')
+            if error:
+                messagebox.showerror('Fill the eBay form', error, parent=win); return
+            report = payload or {}
+            text = ebay_autofill.summary(report)
+            if report.get('ok'):
+                messagebox.showinfo('Fill the eBay form', text, parent=win)
+                status.set('The form is filled. Check it in eBay, then publish it yourself.')
+            else:
+                messagebox.showwarning('Fill the eBay form', text, parent=win)
+                status.set('Partly filled - the left-for-you list says what remains.')
+        win.after(150, poll)
+
     buttons = ttk.Frame(win); buttons.pack(anchor='w', padx=10, pady=8)
     ttk.Button(buttons, text='Save draft…', command=save).pack(side='left')
     ttk.Button(buttons, text='Open draft…', command=load).pack(side='left', padx=5)
     ttk.Button(buttons, text='Create handoff page…', command=export).pack(side='left')
+    fill_button = ttk.Button(buttons, text='Fill the eBay form for me…', command=autofill)
+    fill_button.pack(side='left', padx=5)
