@@ -53,10 +53,15 @@ from browser_utils import browser_executable
 from process_utils import no_window_kwargs
 from user_settings import normalize_web_url
 
-#: The variation attribute eBay's dialog is given. "Card choice" is the name
-#: the handoff page already uses, so what the seller reads on the page is
-#: what appears in the listing.
-ATTRIBUTE = "Card choice"
+#: The variation attribute the card choices are created under - a *new*
+#: attribute on the listing, not the one the template already carries.
+ATTRIBUTE = "Cards:"
+
+#: The template's own attribute, populated with the previous set's values.
+#: The run removes it once the new attribute holds every card choice, so
+#: the combinations grid ends up with one row per new card instead of the
+#: old values multiplied into them.
+OLD_ATTRIBUTE = "Cards"
 
 #: How many of a card's photos are attached to its variation - front and
 #: back, the same two the Quick List and the handoff treat as the card.
@@ -235,9 +240,11 @@ def plan(rows, attribute=ATTRIBUTE, photos=True):
     steps = [
         {"name": "open", "detail": "open the template in a browser window Alex Collect can type into"},
         {"name": "variations", "detail": "open Edit variations"},
-        {"name": "attribute", "detail": "name the variation %r (or keep the "
-                                        "attribute the template already has)" % attribute},
+        {"name": "attribute", "detail": "create the attribute %r (or use it "
+                                        "if the listing already has it)" % attribute},
         {"name": "values", "detail": "enter %d card choice%s (one value each)" % (len(rows), many)},
+        {"name": "cleanup", "detail": "remove the template's old %r attribute, so the "
+                                      "grid holds only the new cards" % OLD_ATTRIBUTE},
         {"name": "grid", "detail": "open the variation combinations"},
         {"name": "fields", "detail": "fill SKU, price and quantity on each of %d rows (%d fields)"
          % (len(rows), len(rows) * 3)},
@@ -278,9 +285,9 @@ def summary(report):
                         counts.get("photos", 0),
                         "s" if counts.get("photos", 0) != 1 else ""))
         if any(step.get("name") == "attribute" and
-               step.get("detail") == "the attribute already in the template"
+               step.get("detail") == "already an attribute"
                for step in report.get("steps") or []):
-            lines.append("The template already had a variation attribute - "
+            lines.append("The listing already had that variation attribute - "
                          "it was used as it was.")
     manual = list(report.get("manual") or [])
     omitted = int(report.get("manual_omitted") or 0)
@@ -1404,12 +1411,14 @@ SCRIPT = r"""
     //  "Variation", "attribute", "name your variation" - and never a bare
     //  "custom": the listing form's own Custom label (SKU) field would take
     //  the variation's name if it were enough, and typing it there would be
-    //  typing into the wrong box without a sign of it.
+    //  typing into the wrong box without a sign of it. The "Enter a unique
+    //  attribute" box is excluded too: that one *creates* an attribute,
+    //  which is ensureAttribute's job, not a place to rename anything.
     var inputs = textInputs(where);
     for (var i = 0; i < inputs.length; i++) {
       var meta = fieldMeta(inputs[i]);
       if (/variation|attribute|name your/i.test(meta) &&
-          !/search|filter|title|sku|custom label|price|qty|quantity|description/i.test(meta)) {
+          !/search|filter|title|sku|custom label|price|qty|quantity|description|parent-attribute|unique attribute/i.test(meta)) {
         return inputs[i];
       }
     }
@@ -1523,7 +1532,12 @@ SCRIPT = r"""
         if (after || before) return after || before;
       }
     }
-    return findValueInput(scopeEl());
+    //  Nothing here claims to be the box. The old anywhere-search is
+    //  deliberately *not* tried as a fallback: on the live editor it
+    //  ends at the bulk price bar and the grid, and typing into those
+    //  is how a run fills the page with stray text. If the box is
+    //  behind its control, ensureValueBox presses that control first.
+    return null;
   }
   async function ensureValueBox() {
     var box = valueBox();
@@ -1534,7 +1548,7 @@ SCRIPT = r"""
     if (keepers.length) {
       var clicked = safeClick(keepers[0]);
       if (clicked.ok) {
-        await sleep(250);
+        await sleep(300);
         box = valueBox();
         if (box) return box;
         var active = document.activeElement;
@@ -1544,7 +1558,7 @@ SCRIPT = r"""
         }
       }
     }
-    return valueBox();
+    return null;
   }
   function boxDiagnosis(box) {
     //  What the run typed into and what was around it - the line that
@@ -1571,23 +1585,35 @@ SCRIPT = r"""
            (near.length ? "; buttons nearby: " + near.join(", ").slice(0, 160) : "");
   }
   async function confirmNear(box) {
-    //  The button that belongs to the box - Save, Done, "Add value" -
-    //  never a bare "Add": that one belongs to the attributes above and
-    //  opens a dialog of its own.
+    //  The button that commits what is in the box. Nearest first: the
+    //  control *after* the box in the same row - on the live editor that
+    //    is the value row's own Add - then anything before it (the
+    //  "create your own" control), and only then the same in a wider
+    //    container. An Add that precedes the box belongs to the
+    //  attributes above it and opens a dialog of its own, so following
+    //    position is part of the rule, not a detail.
+    var meta = fieldMeta(box);
+    var isBox = KEEPER.test(meta) || BOX_ID.test(meta);
     var host = box.parentElement, up;
     for (up = 0; up < 3 && host; up++, host = host.parentElement) {
-      var named = null, noun = null, bare = null;
+      var follow = null, precede = null;
       var buttons = all("button, [role='button'], input[type='button'], input[type='submit']", host);
       for (var i = 0; i < buttons.length; i++) {
         var el = buttons[i];
         if (!enabled(el)) continue;
-        var name = squash(nameOf(el));
-        if (!name || !allowed(name)) continue;
-        if (/^(save|done|confirm|ok)\b/i.test(name)) named = named || el;
-        else if (/^add\s+\S/i.test(name)) noun = noun || el;
-        else if (up === 0 && /^add$/i.test(name)) bare = bare || el;
+        var words = squash(nameOf(el));
+        if (!words || !allowed(words)) continue;
+        var ok = /^(save|done|confirm|ok)\b/i.test(words) ||
+                 (isBox && /^create\b/i.test(words)) ||
+                 (/^add\b/i.test(words) &&
+                  !/combination|row|attribute|photo|listing/i.test(words));
+        if (!ok) continue;
+        var position = 0;
+        try { position = box.compareDocumentPosition(el); } catch (e) { position = 0; }
+        if (position & 4) { follow = follow || el; }
+        else if (position & 2) { precede = el; }
       }
-      var pick = named || noun || bare;
+      var pick = follow || precede;
       if (pick) {
         var clicked = safeClick(pick);
         if (clicked.ok) return clicked.clicked;
@@ -1687,6 +1713,120 @@ SCRIPT = r"""
     return { ok: false, reason: "no variation name field found (" +
              (state.scope ? "in the dialog" : "on the page") + "; " +
              textInputs(scope).length + " text fields visible)" };
+  }
+
+  function attributeChips() {
+    //  Every attribute the editor holds, read off the remove control each
+    //  one carries: aria "Remove Cards attribute" -> "Cards".
+    var names = [];
+    var pool = all("button, [role='button']", scopeEl());
+    for (var i = 0; i < pool.length; i++) {
+      var label = squash(pool[i].getAttribute && pool[i].getAttribute("aria-label"));
+      var match = /^Remove (.+) attribute$/i.exec(label);
+      if (match && names.indexOf(match[1]) === -1) names.push(match[1]);
+    }
+    return names;
+  }
+  function newAttributeInput() {
+    //  The box that says "Enter a unique attribute ..." - named on the
+    //  live page msku-custom-parent-attribute-input.
+    var inputs = textInputs(scopeEl());
+    for (var i = 0; i < inputs.length; i++) {
+      var meta = fieldMeta(inputs[i]);
+      if (/parent-attribute-input|enter a unique attribute/i.test(meta)) return inputs[i];
+    }
+    return null;
+  }
+  async function ensureAttribute(name) {
+    //  The card choices go into their own attribute, not the one the
+    //  template arrived with: create it here (or use it, on a listing
+    //  that already has it) and say which other attributes were present.
+    name = squash(name);
+    if (!name) return { ok: false, reason: "empty attribute name" };
+    ensureScope();
+    var before = attributeChips();
+    if (before.indexOf(name) !== -1) {
+      return { ok: true, existing: true, strategy: "already an attribute",
+               others: before.filter(function (other) { return other !== name; }) };
+    }
+    var input = newAttributeInput();
+    if (!input) {
+      //  The form may be behind the attributes' own Add control - the one
+      //  whose aria-label is exactly "Add", not the value row's Add.
+      var adds = all("button, [role='button']", scopeEl()).filter(function (el) {
+        if (!enabled(el)) return false;
+        var aria = squash(el.getAttribute && el.getAttribute("aria-label"));
+        return /^add$/i.test(aria) && allowed(aria);
+      });
+      if (adds.length) { safeClick(adds[0]); await sleep(300); input = newAttributeInput(); }
+    }
+    if (!input) {
+      return { ok: false, reason: "no field to create an attribute in (attributes so far: " +
+               (before.join(", ") || "none") + ")" };
+    }
+    setNativeValue(input, name);
+    try { input.focus(); } catch (e) { /* the browser keeps its own */ }
+    pressEnter(input);
+    await sleep(400);
+    var after = attributeChips();
+    if (after.indexOf(name) === -1) {
+      //  Enter is not always the submit here: the Save that belongs to
+      //  this field - the first one after it - is the other way in.
+      var host = input.parentElement, up;
+      for (up = 0; up < 3 && host && after.indexOf(name) === -1;
+           up++, host = host.parentElement) {
+        var buttons = all("button, [role='button']", host);
+        for (var i = 0; i < buttons.length; i++) {
+          var el = buttons[i];
+          if (!enabled(el)) continue;
+          var follow = 0;
+          try { follow = input.compareDocumentPosition(el); } catch (e) { follow = 0; }
+          if (!(follow & 4)) continue;
+          var words = squash(nameOf(el));
+          if (!/^save\b/i.test(words) || !allowed(words)) continue;
+          var clicked = safeClick(el);
+          if (clicked.ok) { await sleep(700); }
+          break;
+        }
+        after = attributeChips();
+      }
+    }
+    if (after.indexOf(name) === -1) {
+      return { ok: false, reason: "the attribute did not appear (typed into: " +
+               (fieldMeta(input) || squash(input.tagName)).slice(0, 80) +
+               "; attributes now: " + (after.join(", ") || "none") + ")" };
+    }
+    return { ok: true, strategy: "created the attribute",
+             others: before.filter(function (other) { return other !== name; }) };
+  }
+  async function removeAttribute(name) {
+    //  The one directed destructive click, and it is exact: a control
+    //  whose own words are "Remove <name> attribute", where <name> is the
+    //  old attribute spelled out by the caller - nothing else is ever
+    //  pressed here, whatever else the page offers. The click is only
+    //  half the job: the attribute has to actually be gone before the
+    //  grid is opened, or every new card multiplies with every old one.
+    name = squash(name);
+    if (!name) return { ok: false, reason: "empty attribute name" };
+    ensureScope();
+    var escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    var want = new RegExp("^Remove " + escaped + " attribute$", "i");
+    var pool = all("button, [role='button']", scopeEl()), target = null;
+    for (var i = 0; i < pool.length; i++) {
+      var label = squash(pool[i].getAttribute && pool[i].getAttribute("aria-label"));
+      if (want.test(label)) { target = pool[i]; break; }
+    }
+    if (!target) return { ok: true, skipped: true, reason: "not there" };
+    if (!enabled(target)) return { ok: false, reason: "the remove control is not pressable" };
+    try { target.click(); } catch (e) { return { ok: false, reason: squash(e) }; }
+    await sleep(600);
+    var left = attributeChips();
+    if (left.indexOf(name) !== -1) {
+      return { ok: false, reason: "the attribute is still listed after the click" +
+               (left.length ? " (attributes now: " + left.join(", ") + ")" : "") +
+               " - a confirmation may be in the way" };
+    }
+    return { ok: true, clicked: "Remove " + name + " attribute" };
   }
   async function addValue(value) {
     value = squash(value);
@@ -1979,6 +2119,8 @@ SCRIPT = r"""
     node: node,
     gridReady: function (sample) { return gridPresent(sample); },
     setAttributeName: setAttributeName,
+    ensureAttribute: ensureAttribute,
+    removeAttribute: removeAttribute,
     addValue: addValue,
     prepareValue: prepareValue,
     checkValue: checkValue,
@@ -2264,12 +2406,12 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                            "open it by hand and run Fill again")
         _step(report, "variations", True, entered or "already open", say)
 
-        answer = ac("setAttributeName", attribute, timeout=30.0) or {}
+        answer = ac("ensureAttribute", attribute, timeout=30.0) or {}
         if not answer.get("ok"):
-            raise CDPError("the variation could not be named (%s). Name it %r in "
-                           "the dialog yourself, then run Fill again - the card "
+            raise CDPError("the attribute %r could not be created (%s). Create it "
+                           "in the editor yourself, then run Fill again - the card "
                            "choices were not entered."
-                           % (answer.get("reason") or "no field found", attribute))
+                           % (attribute, answer.get("reason") or "no field found"))
         _step(report, "attribute", True, answer.get("strategy", ""), say)
 
         for number, row in enumerate(rows, 1):
@@ -2303,6 +2445,21 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         if not (report["counts"]["values"] or report["counts"]["values_skipped"]):
             raise CDPError("no card choices were entered - check the variations "
                            "dialog on screen and run Fill again")
+
+        #  The template's own attribute, with the previous set's values, is
+        #  what the combinations would multiply the new cards by. It goes
+        #  now, while the editor is open and before the grid is asked for:
+        #  one click, on a control whose words are exactly "Remove Cards
+        #  attribute", and never anything else on the page.
+        answer = ac("removeAttribute", OLD_ATTRIBUTE, timeout=20.0) or {}
+        if not (answer.get("ok") or answer.get("skipped")):
+            raise CDPError("the template's old %r attribute could not be removed "
+                           "(%s). Remove it in the editor yourself, then run Fill "
+                           "again - otherwise every new card multiplies with every "
+                           "old one."
+                           % (OLD_ATTRIBUTE, answer.get("reason") or "no control found"))
+        _step(report, "cleanup", True,
+              "removed" if not answer.get("skipped") else "already gone", say)
 
         sample = squash(rows[0].get("label"))
         answer = ac("toGrid", sample, timeout=30.0) or {}
