@@ -641,6 +641,27 @@ class Connection:
             raise CDPError("On the eBay page: %s" % squash(text)[:300])
         return (result.get("result") or {}).get("value")
 
+    def evaluate_node(self, expression, timeout=30.0):
+        """Run ``expression`` and bring back the page's own reference to it.
+
+        A selector string can only be resolved against the top document;
+        CDP's file APIs take this reference instead, and it points at the
+        element wherever the script found it - embedded frame and all.
+        """
+        result = self.call("Runtime.evaluate",
+                           {"expression": expression, "returnByValue": False,
+                            "awaitPromise": True, "userGesture": True},
+                           timeout=timeout)
+        details = result.get("exceptionDetails")
+        if details:
+            text = ((details.get("exception") or {}).get("description")
+                    or details.get("text") or "the page refused the script")
+            raise CDPError("On the eBay page: %s" % squash(text)[:300])
+        object_id = (result.get("result") or {}).get("objectId")
+        if not object_id:
+            raise CDPError("the page did not hand back a reference to that element")
+        return object_id
+
 
 class Session:
     """One page of the driven browser, spoken to through ``__ac``."""
@@ -676,10 +697,24 @@ class Session:
         return self.ac("init", {"allow": list(ALLOW_CLICK),
                                 "forbid": list(FORBIDDEN_CLICK)})
 
-    def set_files(self, files, selector=None, backend_node=None):
+    def node_id(self, selector, timeout=15.0):
+        """A reference CDP's file APIs accept, for a marked element.
+
+        ``None`` when the script cannot see the element any more - the
+        caller falls back to answering the page's own file chooser.
+        """
+        try:
+            return self.conn.evaluate_node("__ac.node(%s)" % json.dumps(selector),
+                                           timeout=timeout)
+        except CDPError:
+            return None
+
+    def set_files(self, files, selector=None, backend_node=None, object_id=None):
         """Hand downloaded photos to a file input in the page."""
         params = {"files": [str(path) for path in files]}
-        if selector:
+        if object_id:
+            params["objectId"] = object_id
+        elif selector:
             params["selector"] = selector
         elif backend_node is not None:
             params["backendNodeId"] = int(backend_node)
@@ -879,10 +914,15 @@ SCRIPT = r"""
   function visible(el) {
     if (!el) return false;
     if (el.nodeType === 1 && el.hidden) return false;
-    if (root.getComputedStyle && el.ownerDocument) {
-      var style = null;
-      try { style = root.getComputedStyle(el); } catch (e) { style = null; }
-      if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+    if (el.ownerDocument) {
+      //  The element's own window: an element inside an embedded frame is
+      //  styled by that frame's document, not by the page's.
+      var view = el.ownerDocument.defaultView;
+      if (view && view.getComputedStyle) {
+        var style = null;
+        try { style = view.getComputedStyle(el); } catch (e) { style = null; }
+        if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+      }
     }
     return true;
   }
@@ -962,13 +1002,56 @@ SCRIPT = r"""
     fire(el, "blur");
   }
 
+  function attached(el) {
+    //  ``isConnected`` follows the element into whatever document holds it;
+    //    ``document.contains`` says no for anything in an embedded frame.
+    if (!el) return false;
+    if (typeof el.isConnected === "boolean") return el.isConnected;
+    try { return !!(el.ownerDocument && el.ownerDocument.contains(el)); }
+    catch (e) { return false; }
+  }
   function scopeEl() {
-    if (state.scope && document.contains && document.contains(state.scope)) return state.scope;
+    if (state.scope && attached(state.scope)) return state.scope;
     return document;
   }
+  function searchRoots(where) {
+    //  Everything the search has to look inside: the document asked for,
+    //  every same-origin frame embedded in it, and every open shadow root
+    //  along the way. eBay's variations editor lives in an embedded frame
+    //  - a search that stops at the top document sees the dialog's shell
+    //    and none of its fields, and reads that as an empty dialog.
+    var roots = [where || document];
+    function grow(root, depth) {
+      if (!root || depth > 4) return;
+      var frames = [];
+      try { frames = Array.prototype.slice.call(root.querySelectorAll("iframe, frame")); }
+      catch (e) { return; }
+      for (var i = 0; i < frames.length; i++) {
+        var doc = null;
+        try { doc = frames[i].contentDocument; } catch (e) { doc = null; }  // cross-origin
+        if (doc && roots.indexOf(doc) === -1) { roots.push(doc); grow(doc, depth + 1); }
+      }
+      var nodes = [];
+      try { nodes = Array.prototype.slice.call(root.querySelectorAll("*")); }
+      catch (e) { nodes = []; }
+      for (var j = 0; j < nodes.length; j++) {
+        var shadow = nodes[j].shadowRoot;
+        if (shadow && roots.indexOf(shadow) === -1) { roots.push(shadow); grow(shadow, depth + 1); }
+      }
+    }
+    grow(roots[0], 0);
+    return roots;
+  }
   function all(selector, where) {
-    try { return Array.prototype.slice.call((where || document).querySelectorAll(selector)); }
-    catch (e) { return []; }
+    var roots, out = [], i, j;
+    try { roots = searchRoots(where); } catch (e) { return []; }
+    for (i = 0; i < roots.length; i++) {
+      try {
+        var found = roots[i].querySelectorAll(selector);
+        for (j = 0; j < found.length; j++) out.push(found[j]);
+      } catch (e) { /* one unfriendly root must not lose the rest */ }
+    }
+    return out;
   }
   function fieldMeta(el) {
     if (!el) return "";
@@ -1053,8 +1136,9 @@ SCRIPT = r"""
     var i, scope;
     for (i = 0; i < exact.length; i++) {
       scope = rowScope(exact[i]);
-      if (scope && scope.querySelector &&
-          scope.querySelector("input, textarea, button, [role='button']")) return scope;
+      if (scope && all("input, textarea, button, [role='button']", scope).length) {
+        return scope;
+      }
     }
     var rows = all("tr, [role='row'], li").filter(function (el) {
       return textOf(el).indexOf(wanted) !== -1 && el.querySelector &&
@@ -1083,9 +1167,13 @@ SCRIPT = r"""
     //  for: treating anything else as the editor is how a run ends up
     //  reading the listing form while believing the dialog is open.
     for (var i = dialogs.length - 1; i >= 0; i--) {
-      if (!textInputs(dialogs[i]).length) continue;
+      var dlg = dialogs[i];
+      if (!textInputs(dlg).length) continue;
+      //  The wording, or an embedded frame: the editor's own words live in
+      //  the frame's document, which ``textContent`` here never reaches.
       if (/variation|attribute|value|option|choice|bulk|apply|add/i
-          .test(squash(dialogs[i].textContent || ""))) return dialogs[i];
+          .test(squash(dlg.textContent || "")) ||
+          all("iframe, frame", dlg).length) return dlg;
     }
     return null;
   }
@@ -1094,7 +1182,12 @@ SCRIPT = r"""
   //  dialog is there, and everything after it is searched inside that one
   //  window instead of the whole page.
   function ensureScope() {
-    if (state.scope && (!document.contains || document.contains(state.scope))) return state.scope;
+    //  A scope is only kept while it has fields to type into: the shell of
+    //  a dialog whose form has not loaded yet is not the editor, and
+    //  treating it as one is how a run ends up reporting an empty dialog.
+    if (state.scope && attached(state.scope) && textInputs(state.scope).length) {
+      return state.scope;
+    }
     state.scope = currentDialog();
     return state.scope;
   }
@@ -1269,9 +1362,9 @@ SCRIPT = r"""
     //  are the tell that this editor is usable as it stands. Only inside a
     //  dialog - on the whole page this would be the wrong conclusion.
     if (state.scope) {
-      var listed = scopeEl().querySelector(
-        "li, tbody tr, [role='option'], [role='listitem']");
-      if (listed && findValueInput()) {
+      var listed = all("li, tbody tr, [role='option'], [role='listitem']",
+                       scopeEl());
+      if (listed.length && findValueInput()) {
         return { ok: true, strategy: "the attribute already in the template",
                  existing: true };
       }
@@ -1412,8 +1505,8 @@ SCRIPT = r"""
   function fileInput(wanted) {
     var row = rowFor(wanted);
     if (!row) return "";
-    var input = row.querySelector('input[type="file"]');
-    return input ? mark(input) : "";
+    var inputs = all('input[type="file"]', row);
+    return inputs.length ? mark(inputs[0]) : "";
   }
   function photoButton(wanted) {
     var row = rowFor(wanted);
@@ -1433,8 +1526,8 @@ SCRIPT = r"""
   function anyFileInput() {
     var dialogs = all('[role="dialog"], .modal, [class*="modal"]');
     for (var i = 0; i < dialogs.length; i++) {
-      var found = dialogs[i].querySelector('input[type="file"]');
-      if (found) return mark(found);
+      var found = all('input[type="file"]', dialogs[i]);
+      if (found.length) return mark(found[0]);
     }
     var allInputs = all('input[type="file"]');
     for (i = 0; i < allInputs.length; i++) {
@@ -1443,10 +1536,17 @@ SCRIPT = r"""
     return "";
   }
   function clickSelector(selector) {
-    var el = null;
-    try { el = document.querySelector(selector); } catch (e) { el = null; }
-    if (!el) return { ok: false, reason: "the photo control is not on the page" };
-    return click(el);
+    //  The mark may sit in an embedded frame; the search reaches there.
+    var hits = all(selector);
+    if (!hits.length) return { ok: false, reason: "the photo control is not on the page" };
+    return click(hits[0]);
+  }
+  function node(selector) {
+    //  The element itself, for CDP's file APIs - a selector string can
+    //  only be resolved against the top document, and the file inputs are
+    //  not all there.
+    var hits = all(selector);
+    return hits.length ? hits[0] : null;
   }
   function commit() {
     if (!ensureScope()) return { ok: false, reason: "the editor was not identified, so nothing was pressed" };
@@ -1476,7 +1576,16 @@ SCRIPT = r"""
       });
     }
     out.dialogs = all('[role="dialog"], .modal').length;
-    out.dialogs_visible = all('[role="dialog"], .modal').filter(visible).length;
+    var shown = all('[role="dialog"], .modal').filter(visible);
+    out.dialogs_visible = shown.length;
+    //  What each open dialog actually holds - the shell, its fields, its
+    //  frames: an editor behind glass looks exactly like an empty dialog
+    //  unless this says which it was.
+    out.dialogs_seen = shown.map(function (dlg) {
+      return {text: squash(dlg.textContent).slice(0, 160),
+              inputs: textInputs(dlg).length,
+              frames: all("iframe, frame", dlg).length};
+    });
     return out;
   }
 
@@ -1496,6 +1605,7 @@ SCRIPT = r"""
     },
     openVariations: openVariations,
     inVariations: inVariations,
+    node: node,
     gridReady: function (sample) { return gridPresent(sample); },
     setAttributeName: setAttributeName,
     addValue: addValue,
@@ -1818,10 +1928,12 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     try:
                         selector = ac("fileInput", label, timeout=20.0)
                         if selector:
-                            session.set_files(selector=selector, files=paths)
-                            trace.write("photos handed to the file input: %s"
-                                        % _brief(paths))
-                            attached = True
+                            handle = session.node_id(selector)
+                            if handle:
+                                session.set_files(files=paths, object_id=handle)
+                                trace.write("photos handed to the file input: %s"
+                                            % _brief(paths))
+                                attached = True
                     except Exception:
                         attached = False
                     if not attached:
