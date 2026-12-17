@@ -1218,6 +1218,8 @@ FIXTURE = """<!doctype html>
   <button id="addBtn">Add</button>
   <button id="createOwn" aria-label="Create your own - Cards">+ Create your own - Cards</button>
   <input id="ownValue" hidden>
+  <label for="msku-custom-option-input">+ Create your own - Cards</label>
+  <input id="msku-custom-option-input">
   <ul id="chips"></ul>
   <button id="continueBtn">Continue</button>
   <div id="grid" hidden>
@@ -1257,20 +1259,27 @@ FIXTURE = """<!doctype html>
   //  This editor's value box has no wording of its own: it belongs to the
   //  "create your own" control and appears when that control is pressed.
   document.getElementById("createOwn").addEventListener("click", function () {
+    window.__createPressed = (window.__createPressed || 0) + 1;
     document.getElementById("ownValue").hidden = false;
     document.getElementById("ownValue").focus();
   });
-  document.getElementById("ownValue").addEventListener("keydown", function (event) {
-    if (event.key !== "Enter") return;
-    event.preventDefault();
-    var box = document.getElementById("ownValue");
+  function addFrom(box) {
     var value = box.value.trim();
     if (!value) return;
     var li = document.createElement("li");
     li.textContent = value;
     document.getElementById("chips").appendChild(li);
     box.value = "";
+  }
+  document.getElementById("ownValue").addEventListener("keydown", function (event) {
+    if (event.key === "Enter") { event.preventDefault(); addFrom(event.target); }
   });
+  //  This editor's real box: an id like the live page's msku-custom-option-input,
+  //  a label, and no placeholder of its own.
+  document.getElementById("msku-custom-option-input").addEventListener("keydown",
+    function (event) {
+      if (event.key === "Enter") { event.preventDefault(); addFrom(event.target); }
+    });
   document.getElementById("continueBtn").addEventListener("click", function () {
     document.getElementById("grid").hidden = false;
     var body = document.getElementById("gridBody");
@@ -1459,12 +1468,28 @@ function assert(condition, what) {
   //  type into the box it reveals.
   document.getElementById("attrName").hidden = true;
   document.getElementById("valueBox").hidden = true;
+  document.getElementById("msku-custom-option-input").hidden = true;
   result = await ac.addValue("Card Three");
   assert(result.ok, "the box beside Create your own is found: " + JSON.stringify(result));
   assert(Array.prototype.some.call(document.querySelectorAll("#chips li"), function (li) {
     return li.textContent === "Card Three";
   }), "the card choice landed in the values list");
   document.getElementById("attrName").hidden = false;
+  document.getElementById("valueBox").hidden = false;
+  document.getElementById("msku-custom-option-input").hidden = false;
+
+  //  The box the live editor names by id - msku-custom-option-input - with
+  //  a label and no placeholder: found by its name, with no control to
+  //  press first.
+  dom.window.__createPressed = 0;
+  document.getElementById("valueBox").hidden = true;
+  result = await ac.addValue("Card Named");
+  assert(result.ok, "the box named custom-option-input is found: " + JSON.stringify(result));
+  assert(dom.window.__createPressed === 0,
+         "no control was pressed to find a box that was already there");
+  assert(Array.prototype.some.call(document.querySelectorAll("#chips li"), function (li) {
+    return li.textContent === "Card Named";
+  }), "the card choice from the named box landed in the values list");
   document.getElementById("valueBox").hidden = false;
 
   const snapshot = ac.snapshot();
