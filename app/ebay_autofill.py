@@ -53,15 +53,12 @@ from browser_utils import browser_executable
 from process_utils import no_window_kwargs
 from user_settings import normalize_web_url
 
-#: The variation attribute the card choices are created under - a *new*
-#: attribute on the listing, not the one the template already carries.
-ATTRIBUTE = "Cards:"
-
-#: The template's own attribute, populated with the previous set's values.
-#: The run removes it once the new attribute holds every card choice, so
-#: the combinations grid ends up with one row per new card instead of the
-#: old values multiplied into them.
-OLD_ATTRIBUTE = "Cards"
+#: The variation attribute the card choices go into - the one the
+#: template already carries. The run deletes that attribute's own values
+#: first (clearOptions), so the grid ends up with one row per new card
+#: instead of the old values multiplied into them. The attribute itself
+#: is never removed.
+ATTRIBUTE = "Cards"
 
 #: How many of a card's photos are attached to its variation - front and
 #: back, the same two the Quick List and the handoff treat as the card.
@@ -242,9 +239,9 @@ def plan(rows, attribute=ATTRIBUTE, photos=True):
         {"name": "variations", "detail": "open Edit variations"},
         {"name": "attribute", "detail": "create the attribute %r (or use it "
                                         "if the listing already has it)" % attribute},
+        {"name": "cleanup", "detail": "delete the values the template already has "
+                                      "in %r, so only the new cards remain" % attribute},
         {"name": "values", "detail": "enter %d card choice%s (one value each)" % (len(rows), many)},
-        {"name": "cleanup", "detail": "remove the template's old %r attribute, so the "
-                                      "grid holds only the new cards" % OLD_ATTRIBUTE},
         {"name": "grid", "detail": "open the variation combinations"},
         {"name": "fields", "detail": "fill SKU, price and quantity on each of %d rows (%d fields)"
          % (len(rows), len(rows) * 3)},
@@ -288,7 +285,7 @@ def summary(report):
                step.get("detail") == "already an attribute"
                for step in report.get("steps") or []):
             lines.append("The listing already had that variation attribute - "
-                         "it was used as it was.")
+                         "its old values were cleared and the new cards went in.")
     manual = list(report.get("manual") or [])
     omitted = int(report.get("manual_omitted") or 0)
     if manual:
@@ -2011,6 +2008,211 @@ SCRIPT = r"""
     }
     return { ok: true, clicked: "Remove " + name + " attribute" };
   }
+  var OPTION_REMOVE = /^Remove (.+) option$/i;
+  function escapeName(name) {
+    return name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  function optionRemovesIn(root) {
+    var pool = all("button, [role='button']", root), out = [];
+    for (var i = 0; i < pool.length; i++) {
+      var label = squash(pool[i].getAttribute && pool[i].getAttribute("aria-label"));
+      if (OPTION_REMOVE.test(label) && visible(pool[i])) out.push(pool[i]);
+    }
+    return out;
+  }
+  function optionRemoveButtons(name) {
+    //  Every visible control that deletes one value of THIS attribute,
+    //  found through the controls that name the attribute - the row
+    //  "Create your own - Cards" or the header's own "Remove Cards
+    //  attribute" - and collected only from the container that holds
+    //  them. Never a sweep of every "Remove ... option" on the page:
+    //  that would take other attributes' values with it, so with no
+    //  scoped container the answer is a refusal saying what was seen,
+    //  never a broader click.
+    var pool = all("button, [role='button']", scopeEl());
+    var escaped = escapeName(name);
+    var named = new RegExp("^create your own\\s*-\\s*" + escaped + "$", "i");
+    var wanted = new RegExp("^Remove " + escaped + " attribute$", "i");
+    var roots = [], keeper = false, header = false, total = 0;
+    for (var i = 0; i < pool.length; i++) {
+      var label = squash(pool[i].getAttribute && pool[i].getAttribute("aria-label"));
+      if (OPTION_REMOVE.test(label)) {
+        if (visible(pool[i])) total++;
+        continue;
+      }
+      if (named.test(label)) { keeper = true; roots.push(pool[i]); }
+      else if (wanted.test(label)) { header = true; roots.push(pool[i]); }
+    }
+    for (var r = 0; r < roots.length; r++) {
+      var host = roots[r].parentElement, up;
+      for (up = 0; up < 8 && host; up++, host = host.parentElement) {
+        var found = optionRemovesIn(host);
+        if (found.length) {
+          return { buttons: found, host: host, total: total,
+                   keeper: keeper, header: header };
+        }
+      }
+    }
+    return { buttons: [], host: null, total: total, keeper: keeper, header: header };
+  }
+  function openDialogs() {
+    var dlgs = all("[role='dialog'], [aria-modal='true']", scopeEl()), out = [];
+    for (var i = 0; i < dlgs.length; i++) if (visible(dlgs[i])) out.push(dlgs[i]);
+    return out;
+  }
+  function freshDialogs(before) {
+    //  A dialog that was not on the page until our click - the page's
+    //  own yes/no about losing the value's rows, never one that was
+    //  already open for some other reason.
+    var now = openDialogs(), out = [];
+    for (var i = 0; i < now.length; i++) {
+      if (before.indexOf(now[i]) === -1) out.push(now[i]);
+    }
+    return out;
+  }
+  function affirmativeIn(dlg) {
+    var want = /^(yes|confirm|continue|ok|remove|delete|apply|save)$/i;
+    var pool = all("button, [role='button']", dlg);
+    for (var i = 0; i < pool.length; i++) {
+      if (!enabled(pool[i])) continue;
+      var words = squash(nameOf(pool[i]));
+      if (want.test(words)) return pool[i];
+    }
+    return null;
+  }
+  async function clearOptions(name) {
+    //  The template's own values, deleted before the new cards go in:
+    //  the directed destructive clicks of this run - one per value,
+    //  each on a control whose words are exactly "Remove <value> option"
+    //  inside the named attribute's own container, pressed raw (the way
+    //  removeAttribute presses its own) because the click rule refuses
+    //  "Remove" by wording - the exact match is the authorization. A
+    //  yes/no the page raises about losing the value's rows is answered
+    //  only when it appeared from this click, and only with its own
+    //  affirmative control. Every step is kept for the failure line.
+    name = squash(name);
+    if (!name) return { ok: false, reason: "empty attribute name" };
+    ensureScope();
+    var probe = optionRemoveButtons(name);
+    if (!probe.buttons.length) {
+      return { ok: false, reason: "no delete controls for the values of '" + name +
+              "' (" + (probe.keeper ? "the 'Create your own - " + name +
+                        "' row is there"
+                      : "no 'Create your own - " + name + "' row") +
+              "; " + (probe.header ? "its header is there"
+                                  : "no 'Remove " + name + " attribute' header") +
+              "; " + probe.total + " visible 'Remove ... option' buttons on the page)" };
+    }
+    //  The container found here is the attribute's own panel, and it is
+    //  kept: re-climbing from the keeper on every round would walk past
+    //  this panel the moment it empties and land on a shared ancestor
+    //  holding other attributes' values (the run that proved it). A
+    //  panel the page re-rendered away is the one case that re-derives.
+    var panel = probe.host;
+    var seen = probe.buttons.map(function (el) {
+      var hit = OPTION_REMOVE.exec(squash(el.getAttribute("aria-label")));
+      return hit ? hit[1] : "";
+    }).filter(Boolean);
+    var removed = [], notes = [];
+    while (removed.length < 150) {
+      var buttons;
+      if (panel && panel.isConnected) {
+        buttons = optionRemovesIn(panel);
+      } else {
+        var derived = optionRemoveButtons(name);
+        panel = derived.host;
+        buttons = derived.buttons;
+      }
+      if (!buttons.length) break;
+      var target = buttons[0];
+      var label = squash(target.getAttribute("aria-label"));
+      var hit = OPTION_REMOVE.exec(label);
+      var value = hit ? hit[1] : label;
+      if (!enabled(target)) {
+        return { ok: false, removed: removed.length, values: removed.slice(0, 8),
+                 reason: "the delete control for '" + value.slice(0, 40) +
+                         "' is not pressable (" + removed.length +
+                         " deleted so far)" };
+      }
+      var before = openDialogs();
+      try {
+        target.click();
+      } catch (e) {
+        return { ok: false, removed: removed.length, values: removed.slice(0, 8),
+                 reason: "pressing the delete control for '" + value.slice(0, 40) +
+                         "' failed: " + squash(e) };
+      }
+      //  The value can go by itself, or behind the page's own yes/no -
+      //  either way its control has to be gone before the next one is
+      //  touched, so the wait reads the list rather than trusting the
+      //  click.
+      var gone = false, said = "";
+      for (var poll = 0; poll < 10 && !gone; poll++) {
+        await sleep(250);
+        var check = (panel && panel.isConnected)
+          ? optionRemovesIn(panel)
+          : all("button, [role='button']", scopeEl());
+        gone = true;
+        for (var c = 0; c < check.length; c++) {
+          var seenLabel = squash(check[c].getAttribute && check[c].getAttribute("aria-label"));
+          if (seenLabel === label && visible(check[c])) {
+            gone = false;
+            break;
+          }
+        }
+        if (gone) break;
+        if (!said) {
+          var fresh = freshDialogs(before);
+          if (fresh.length) {
+            said = squash(textOf(fresh[0])).slice(0, 400);
+            var yes = affirmativeIn(fresh[0]);
+            if (yes) {
+              try { yes.click(); } catch (e) { /* the line below says it all */ }
+              notes.push("answered the page's '" + squash(nameOf(yes)) +
+                         "' about '" + value.slice(0, 24) + "'");
+            }
+          }
+        }
+      }
+      if (!gone) {
+        if (!said) {
+          var any = openDialogs();
+          if (any.length) said = squash(textOf(any[0])).slice(0, 400);
+        }
+        return { ok: false, removed: removed.length, values: removed.slice(0, 8),
+                 reason: "'" + value.slice(0, 40) + "' is still listed after its " +
+                         "delete control was pressed" +
+                         (said ? " (the page said: \"" + said + "\")"
+                               : " (the page gave no answer)") +
+                         " - " + removed.length + " deleted so far" };
+      }
+      removed.push(value);
+    }
+    //  Every value listed at the start must have lost its control -
+    //  checked page-wide by the exact words, so a control the page
+    //  moved out of the panel cannot pass as deleted, and another
+    //  attribute's values are never in the arithmetic.
+    var pool = all("button, [role='button']", scopeEl());
+    var left = [];
+    for (var s = 0; s < seen.length; s++) {
+      var wanted = "Remove " + seen[s] + " option";
+      for (var p = 0; p < pool.length; p++) {
+        if (visible(pool[p]) &&
+            squash(pool[p].getAttribute && pool[p].getAttribute("aria-label")) === wanted) {
+          left.push(seen[s]);
+          break;
+        }
+      }
+    }
+    if (left.length) {
+      return { ok: false, removed: removed.length, values: removed.slice(0, 8),
+               reason: "'" + left.slice(0, 3).join("', '") + "' still " +
+                       (left.length > 1 ? "have" : "has") + " a delete control after " +
+                       removed.length + " were deleted - the list did not end" };
+    }
+    return { ok: true, removed: removed.length, values: removed.slice(0, 8),
+             notes: notes };
+  }
   async function addValue(value) {
     value = squash(value);
     if (!value) return { ok: false, reason: "empty card choice" };
@@ -2304,6 +2506,7 @@ SCRIPT = r"""
     setAttributeName: setAttributeName,
     ensureAttribute: ensureAttribute,
     removeAttribute: removeAttribute,
+    clearOptions: clearOptions,
     addValue: addValue,
     prepareValue: prepareValue,
     checkValue: checkValue,
@@ -2325,7 +2528,8 @@ SCRIPT = r"""
       setNativeValue: setNativeValue,
       fieldMatches: fieldMatches,
       rowFor: rowFor,
-      saveTiming: saveTiming
+      saveTiming: saveTiming,
+      optionRemoveButtons: optionRemoveButtons
     }
   };
 
@@ -2601,6 +2805,25 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                            % (attribute, answer.get("reason") or "no field found"))
         _step(report, "attribute", True, answer.get("strategy", ""), say)
 
+        #  The attribute the template arrives with holds the previous
+        #  set's values - what the combinations would multiply the new
+        #  cards by. They go now, while the editor is open and before
+        #  anything new is typed: one click per value, each on a control
+        #  whose words are exactly "Remove <value> option" inside this
+        #  attribute's own panel, and never anything else on the page.
+        #  The attribute itself stays - the new cards go into it.
+        answer = ac("clearOptions", attribute, timeout=90.0) or {}
+        if not answer.get("ok"):
+            raise CDPError("the values already in %r could not be deleted "
+                           "(%s). Delete them in the editor yourself, then run "
+                           "Fill again - the card choices were not entered."
+                           % (attribute, answer.get("reason") or "no control found"))
+        cleared = int(answer.get("removed") or 0)
+        _step(report, "cleanup", True,
+              ("deleted %d value%s the template had"
+               % (cleared, "s" if cleared != 1 else ""))
+              if cleared else "the attribute had no values to delete", say)
+
         for number, row in enumerate(rows, 1):
             label = squash(row.get("label"))
             say("Card choice %d of %d: %s" % (number, len(rows), label))
@@ -2632,21 +2855,6 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         if not (report["counts"]["values"] or report["counts"]["values_skipped"]):
             raise CDPError("no card choices were entered - check the variations "
                            "dialog on screen and run Fill again")
-
-        #  The template's own attribute, with the previous set's values, is
-        #  what the combinations would multiply the new cards by. It goes
-        #  now, while the editor is open and before the grid is asked for:
-        #  one click, on a control whose words are exactly "Remove Cards
-        #  attribute", and never anything else on the page.
-        answer = ac("removeAttribute", OLD_ATTRIBUTE, timeout=20.0) or {}
-        if not (answer.get("ok") or answer.get("skipped")):
-            raise CDPError("the template's old %r attribute could not be removed "
-                           "(%s). Remove it in the editor yourself, then run Fill "
-                           "again - otherwise every new card multiplies with every "
-                           "old one."
-                           % (OLD_ATTRIBUTE, answer.get("reason") or "no control found"))
-        _step(report, "cleanup", True,
-              "removed" if not answer.get("skipped") else "already gone", say)
 
         sample = squash(rows[0].get("label"))
         answer = ac("toGrid", sample, timeout=30.0) or {}
