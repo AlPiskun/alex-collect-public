@@ -1778,6 +1778,42 @@ SCRIPT = r"""
     }
     return null;
   }
+  //  How long the create waits for eBay to answer: Enter's own beat, then
+  //  the poll after each Save press. A save that lands slowly is still a
+  //  save - one 700ms check called a success a failure (run 11:13).
+  var saveTiming = { enterWaitMs: 400, pollMs: 400, tries: 10, attempts: 2 };
+  function findSaveFor(input) {
+    //  The Save that belongs to this field - the first save-worded button
+    //  after it, in its row or the two containers above. What was seen on
+    //  the way rides along: the failure line has to say whether there was
+    //  no Save at all, or a Save that could not be pressed.
+    var notes = [];
+    var host = input.parentElement, up;
+    for (up = 0; up < 3 && host; up++, host = host.parentElement) {
+      var buttons = all("button, [role='button']", host);
+      for (var i = 0; i < buttons.length; i++) {
+        var el = buttons[i];
+        var follow = 0;
+        try { follow = input.compareDocumentPosition(el); } catch (e) { follow = 0; }
+        if (!(follow & 4)) continue;
+        var words = squash(nameOf(el));
+        if (!/^save\b/i.test(words)) continue;
+        if (!allowed(words)) {
+          if (notes.indexOf("refused: " + words) === -1) notes.push("refused: " + words);
+          continue;
+        }
+        if (!enabled(el)) {
+          if (notes.indexOf("'" + words + "' not available") === -1) {
+            notes.push("'" + words + "' not available");
+          }
+          continue;
+        }
+        return { el: el, notes: notes };
+      }
+    }
+    if (!notes.length) notes.push("no save found");
+    return { el: null, notes: notes };
+  }
   async function ensureAttribute(name) {
     //  The card choices go into their own attribute, not the one the
     //  template arrived with: create it here (or use it, on a listing
@@ -1808,33 +1844,46 @@ SCRIPT = r"""
     setNativeValue(input, name);
     try { input.focus(); } catch (e) { /* the browser keeps its own */ }
     pressEnter(input);
-    await sleep(400);
+    await sleep(saveTiming.enterWaitMs);
     var after = attributeChips();
+    var saveNotes = [];
     if (after.indexOf(name) === -1) {
       //  Enter is not always the submit here: the Save that belongs to
-      //  this field - the first one after it - is the other way in.
-      var host = input.parentElement, up;
-      for (up = 0; up < 3 && host && after.indexOf(name) === -1;
-           up++, host = host.parentElement) {
-        var buttons = all("button, [role='button']", host);
-        for (var i = 0; i < buttons.length; i++) {
-          var el = buttons[i];
-          if (!enabled(el)) continue;
-          var follow = 0;
-          try { follow = input.compareDocumentPosition(el); } catch (e) { follow = 0; }
-          if (!(follow & 4)) continue;
-          var words = squash(nameOf(el));
-          if (!/^save\b/i.test(words) || !allowed(words)) continue;
-          var clicked = safeClick(el);
-          if (clicked.ok) { await sleep(700); }
+      //  this field is the other way in. Let go of the box first - some
+      //  forms only take the value on blur - then press Save and watch
+      //  the chips for as long as the round-trip can take, twice over.
+      //  Every step along the way is kept for the failure line: a create
+      //  that fails without saying whether Save was found, pressed, or
+      //  unpressable is a failure nobody can fix from the log.
+      blur(input);
+      for (var attempt = 0;
+           attempt < saveTiming.attempts && after.indexOf(name) === -1;
+           attempt++) {
+        var pick = findSaveFor(input);
+        if (!pick.el) {
+          saveNotes = saveNotes.concat(pick.notes);
           break;
         }
-        after = attributeChips();
+        var clicked = safeClick(pick.el);
+        saveNotes.push((attempt ? "again " : "") + (clicked.ok
+          ? "clicked '" + squash(nameOf(pick.el)).slice(0, 40) + "' ok"
+          : "click refused: " + squash(clicked.reason || "")));
+        if (!clicked.ok) break;
+        var waited = 0;
+        for (var poll = 0;
+             poll < saveTiming.tries && after.indexOf(name) === -1;
+             poll++) {
+          await sleep(saveTiming.pollMs);
+          waited += saveTiming.pollMs;
+          after = attributeChips();
+        }
+        saveNotes.push("waited " + waited + "ms");
       }
     }
     if (after.indexOf(name) === -1) {
       return { ok: false, reason: "the attribute did not appear (typed into: " +
                (fieldMeta(input) || squash(input.tagName)).slice(0, 80) +
+               "; save: " + (saveNotes.join(", ") || "not tried") +
                "; attributes now: " + (after.join(", ") || "none") + ")" };
     }
     return { ok: true, strategy: "created the attribute",
@@ -2182,7 +2231,8 @@ SCRIPT = r"""
       click: click,
       setNativeValue: setNativeValue,
       fieldMatches: fieldMatches,
-      rowFor: rowFor
+      rowFor: rowFor,
+      saveTiming: saveTiming
     }
   };
 
