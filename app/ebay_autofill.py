@@ -428,6 +428,64 @@ def ensure_tab(port, url):
     return new_tab(port, url)
 
 
+def find_follow_target(port, current=None, seen=()):
+    """The page a click opened in a new tab, or ``None``.
+
+    eBay opens the variations editor as its own page. A run that stays on
+    the listing form is typing at a door nobody is behind, so the tab our
+    own click spawned (``openerId``) is the one to follow; failing that, a
+    listing-shaped tab that was not there when the run started. Tabs that
+    already existed are never taken - they are the seller's own pages.
+    """
+    mine = str((current or {}).get("id") or "")
+    known = {str(item) for item in (seen or ())}
+    if mine:
+        known.add(mine)
+    pages = [t for t in page_targets(port)
+             if t.get("type") == "page" and t.get("webSocketDebuggerUrl")
+             and str(t.get("id") or "") and str(t.get("id")) not in known]
+    for target in pages:                       # first: the tab our click spawned
+        if mine and str(target.get("openerId") or "") == mine:
+            return target
+    for target in pages:                       # then: a listing page that is new here
+        url = str(target.get("url") or "")
+        if "ebay." in url and any(word in url for word in
+                                  ("lstng", "listing", "template", "sell", "variation")):
+            return target
+    return None
+
+
+def follow_page(session):
+    """Attach to the page a click opened in a new tab; ``None`` when there is none.
+
+    The returned session answers every later call, so the fill continues
+    in the page where the editor actually is. A session with no port (a
+    test double, a window whose port we never learned) has nowhere to
+    follow to, and says so by returning ``None``.
+    """
+    port = getattr(session, "port", None)
+    if not port:
+        return None
+    target = find_follow_target(port, getattr(session, "target", None),
+                                getattr(session, "seen_targets", ()))
+    if not target:
+        return None
+    try:
+        conn = Connection(WebSocket.connect(target["webSocketDebuggerUrl"]))
+    except (OSError, CDPError):
+        return None
+    for method in ("Page.enable", "Runtime.enable", "DOM.enable"):
+        try:
+            conn.call(method, timeout=10.0)
+        except CDPError:
+            pass
+    moved = Session(conn, browser=getattr(session, "browser", ""), target=target)
+    moved.port = port
+    moved.seen_targets = set(getattr(session, "seen_targets", ())) | {
+        str(target.get("id") or "")}
+    return moved
+
+
 class WebSocket:
     """A minimal RFC 6455 client - enough for a DevTools socket on localhost.
 
@@ -806,7 +864,11 @@ def open_session(base, settings=None, url="", progress=None, executable=None):
         raise CDPError("Could not attach to %s: %s" % (label, exc))
     for method in ("Page.enable", "Runtime.enable", "DOM.enable"):
         conn.call(method, timeout=15.0)
-    return Session(conn, browser=label, target=target)
+    session = Session(conn, browser=label, target=target)
+    session.port = port
+    session.seen_targets = {str(t.get("id") or "") for t in page_targets(port)
+                            if t.get("id")}
+    return session
 
 
 def _download(url, timeout=30):
@@ -1575,6 +1637,10 @@ SCRIPT = r"""
         type: squash(el.type || "")
       });
     }
+    out.frames = all("iframe, frame").slice(0, 12).map(function (frame) {
+      return {src: squash(frame.getAttribute && frame.getAttribute("src")).slice(0, 120),
+              visible: visible(frame)};
+    });
     out.dialogs = all('[role="dialog"], .modal').length;
     var shown = all('[role="dialog"], .modal').filter(visible);
     out.dialogs_visible = shown.length;
@@ -1783,6 +1849,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         opened = False
         entered = ""
         clicks = 0
+        followed = 0
         for attempt in range(OPEN_TRIES):
             try:
                 if ac("inVariations", timeout=15.0):
@@ -1817,9 +1884,29 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                             opened = True
                             break
                     except Exception:
-                        pass
+                        #  The page navigated away under the script: put it
+                        #  back and keep asking.
+                        try:
+                            ensure()
+                        except Exception:
+                            pass
                 if opened:
                     break
+                #  The click may have opened the editor as its own page.
+                #  Going there is the point; clicking again here is not.
+                if followed < 2:
+                    moved = follow_page(session)
+                    if moved is not None:
+                        trace.write("the click opened its own page: %s"
+                                    % (moved.target.get("url") or ""))
+                        say("Following the page the click opened…")
+                        session = moved
+                        followed += 1
+                        try:
+                            ensure()
+                        except Exception:
+                            pass
+                        continue
                 if clicks >= 5:
                     break
             sleep(OPEN_INTERVAL)

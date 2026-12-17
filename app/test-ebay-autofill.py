@@ -366,6 +366,53 @@ class TabTests(unittest.TestCase):
         self.assertTrue(any(method == "PUT" and path.startswith("/json/new?")
                             for method, path in recorded), recorded)
 
+    def test_the_tab_our_click_opened_is_the_one_followed(self):
+        port, _recorded = self.serve([
+            {"type": "page", "id": "mine",
+             "url": "https://www.ebay.ca/lstng?draftId=1&mode=SellSimilarItem",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/mine"},
+            {"type": "page", "id": "child", "openerId": "mine",
+             "url": "https://www.ebay.ca/lstng?draftId=2&mode=SellSimilarItem",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/child"},
+        ])
+        target = af.find_follow_target(port, {"id": "mine"}, seen={"mine"})
+        self.assertEqual(target["id"], "child")
+
+    def test_a_new_listing_page_is_followed_even_without_an_opener(self):
+        port, _recorded = self.serve([
+            {"type": "page", "id": "mine",
+             "url": "https://www.ebay.ca/lstng?draftId=1",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/mine"},
+            {"type": "page", "id": "fresh",
+             "url": "https://www.ebay.ca/lstng?draftId=9&mode=SellSimilarItem",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/fresh"},
+        ])
+        target = af.find_follow_target(port, {"id": "mine"}, seen={"mine"})
+        self.assertEqual(target["id"], "fresh")
+
+    def test_a_listing_page_that_was_already_open_is_left_alone(self):
+        port, _recorded = self.serve([
+            {"type": "page", "id": "mine",
+             "url": "https://www.ebay.ca/lstng?draftId=1",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/mine"},
+            {"type": "page", "id": "old",
+             "url": "https://www.ebay.ca/lstng?draftId=0",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/old"},
+        ])
+        self.assertIsNone(af.find_follow_target(port, {"id": "mine"},
+                                                seen={"mine", "old"}))
+
+    def test_a_new_tab_that_is_not_a_listing_is_left_alone(self):
+        port, _recorded = self.serve([
+            {"type": "page", "id": "mine",
+             "url": "https://www.ebay.ca/lstng?draftId=1",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/mine"},
+            {"type": "page", "id": "news", "url": "https://example.com/news",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/news"},
+        ])
+        self.assertIsNone(af.find_follow_target(port, {"id": "mine"},
+                                                seen={"mine"}))
+
     def test_no_template_url_is_named_rather_than_opened_anywhere(self):
         port, _recorded = self.serve([])
         with self.assertRaisesRegex(af.CDPError, "Variations template URL"):
@@ -629,6 +676,11 @@ class FakeFillTests(unittest.TestCase):
         self.assertIn("← ", text)                         # and every answer
         self.assertIn("Card choice 1 of 3", text)         # the progress lines
         self.assertIn("report saved:", text)
+
+    def test_a_session_with_no_port_does_not_go_following_pages(self):
+        #  A test double - and any window whose port we never learned -
+        #  has nowhere to follow to, and the run must carry on here.
+        self.assertIsNone(af.follow_page(FakeSession()))
 
     def test_the_variations_step_says_how_the_editor_was_opened(self):
         responses = {"ready": {"ready": True}, "inVariations": [False, True],
@@ -1184,6 +1236,7 @@ function assert(condition, what) {
   assert(!dom.window.__listed, "nothing published by the refusal");
 
   const snapshot = ac.snapshot();
+  assert(Array.isArray(snapshot.frames), "the snapshot lists the page's frames");
   assert(snapshot.controls.some(function (control) {
     return /Edit variations/.test(control.aria + " " + control.text);
   }), "the snapshot lists the control the run used");
