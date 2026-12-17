@@ -87,8 +87,13 @@ class FakeSession:
                                      "forbid": list(af.FORBIDDEN_CLICK)},)))
         return {"ok": True}
 
-    def set_files(self, files=(), selector=None, backend_node=None):
-        self.calls.append(("set_files", selector, backend_node, tuple(files)))
+    def node_id(self, selector, timeout=15.0):
+        self.calls.append(("node_id", selector))
+        return "object:%s" % selector
+
+    def set_files(self, files=(), selector=None, backend_node=None, object_id=None):
+        self.calls.append(("set_files", selector, backend_node, object_id,
+                           tuple(files)))
 
     def chooser(self, enabled):
         self.chooser_states.append(bool(enabled))
@@ -738,7 +743,15 @@ class FakeFillTests(unittest.TestCase):
         report, session, _folder = self.run_fill(responses)
         attached = [call for call in session.calls if call[0] == "set_files"]
         self.assertEqual(len(attached), 3)
-        self.assertTrue(all(call[1] == '[data-ac-mark="ac1"]' for call in attached))
+        #  The mark is resolved to a page reference before the files are
+        #  handed over: a selector string only resolves against the top
+        #  document, and the file input may not be in it.
+        handles = [call for call in session.calls if call[0] == "node_id"]
+        self.assertTrue(handles and
+                        all(call[1] == '[data-ac-mark="ac1"]' for call in handles),
+                        handles)
+        self.assertTrue(all(call[3] == 'object:[data-ac-mark="ac1"]'
+                            for call in attached), attached)
         self.assertTrue(report["ok"], report)
 
     def test_photos_go_through_a_file_chooser_when_there_is_no_input(self):
@@ -1102,6 +1115,24 @@ function assert(condition, what) {
   result = ac.setAttributeName("Card choice");
   assert(!result.ok, "no name field and nothing listed: stop, do not guess");
   nameField.hidden = false;
+
+  //  The editor's form can live in an embedded frame: the dialog is in the
+  //  page, the fields are in the frame, and the search has to reach in.
+  const frame = document.createElement("iframe");
+  frame.id = "tool";
+  document.getElementById("editor").appendChild(frame);
+  await new Promise(function (resolve) { setTimeout(resolve, 0); });  // the frame's document
+  const frameDoc = frame.contentDocument;
+  frameDoc.body.innerHTML =
+    '<input id="frameName" placeholder="Name your variation">' +
+    '<input id="frameValue" placeholder="Add a value">';
+  nameField.hidden = true;
+  result = ac.setAttributeName("Card choice");
+  assert(result.ok, "the name field inside the embedded frame is found: " + JSON.stringify(result));
+  assert(frameDoc.getElementById("frameName").value === "Card choice",
+         "typed into the frame's field, not somewhere on the page");
+  nameField.hidden = false;
+  frame.remove();
 
   result = ac.setAttributeName("Card choice");
   assert(result.ok, "the variation was named: " + JSON.stringify(result));
