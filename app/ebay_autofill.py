@@ -1477,32 +1477,50 @@ SCRIPT = r"""
   }
 
   var KEEPER = /create your own|add (a |an |another |new |your )?(own )?(value|option|choice)/i;
+  var BOX_ID = /custom.option|option.input|add.value|value.(box|input|field)/i;
+  //  Word-bounded: the live box's own id is msku-custom-option-input, and
+  //  an unbounded /sku/ would read the middle of "msku" as the bulk SKU
+  //  field and skip the box this whole search is for.
+  var NOT_BOX = /\b(search|filter|title|sku|price|qty|quantity|description|note|comment)\b/i;
   function valueBox() {
     //  The box a new value is typed into. First its own wording; then the
-    //  box that belongs to the "create your own" control - this editor's
-    //  box has no wording at all, only a neighbour - and only then the
-    //  old anywhere-in-the-dialog search.
+    //  box that is *named* for what it is - this editor's box carries an
+    //  id like msku-custom-option-input and a label reading "Create your
+    //  own - Cards", with no placeholder anywhere - then the box beside
+    //  that control, and only last the old anywhere-in-the-dialog search,
+    //  which on this page ends at the attributes' own Add button.
     var direct = patternedValueInput(scopeEl());
     if (direct) return direct;
+    var inputs = textInputs(scopeEl()), i, meta;
+    for (i = 0; i < inputs.length; i++) {
+      meta = fieldMeta(inputs[i]);
+      if (!NOT_BOX.test(meta) && KEEPER.test(meta)) return inputs[i];
+    }
+    for (i = 0; i < inputs.length; i++) {
+      meta = fieldMeta(inputs[i]);
+      if (!NOT_BOX.test(meta) && BOX_ID.test(meta)) return inputs[i];
+    }
     var keepers = clickCandidates(function (name) { return KEEPER.test(name); }, scopeEl());
     for (var h = 0; h < keepers.length; h++) {
       var keeper = keepers[h];
       var host = keeper.parentElement;
       for (var up = 0; up < 3 && host; up++, host = host.parentElement) {
-        var inner = textInputs(host), after = null;
-        for (var i = 0; i < inner.length; i++) {
-          var meta = fieldMeta(inner[i]);
-          if (/search|filter|title|sku|price|qty|quantity|description|note|comment/i.test(meta)) {
+        var inner = textInputs(host), after = null, before = null;
+        for (i = 0; i < inner.length; i++) {
+          meta = fieldMeta(inner[i]);
+          if (NOT_BOX.test(meta) || /variation|attribute|name your/i.test(meta)) {
             continue;
           }
-          //  The box the control reveals sits with it, after it - an
-          //  input that precedes the control belongs to something else
-          //  (the attribute's name field, say) and is not the box.
-          var follows = 0;
-          try { follows = keeper.compareDocumentPosition(inner[i]); } catch (e) { follows = 0; }
-          if (follows & 4) { after = after || inner[i]; }
+          //  The box sits with the control that reveals it: after it in
+          //  the document, or beside it - never an input that precedes
+          //  the control and belongs to something else (the attribute's
+          //  name field, say).
+          var position = 0;
+          try { position = keeper.compareDocumentPosition(inner[i]); } catch (e) { position = 0; }
+          if (position & 4) { after = after || inner[i]; }
+          else if (up === 0 && (position & 2)) { before = inner[i]; }
         }
-        if (after) return after;
+        if (after || before) return after || before;
       }
     }
     return findValueInput(scopeEl());
@@ -1530,9 +1548,16 @@ SCRIPT = r"""
   }
   function boxDiagnosis(box) {
     //  What the run typed into and what was around it - the line that
-    //  says where the next fix has to look.
+    //  says where the next fix has to look. The field's own name first:
+    //  the value it holds is what the run just typed, and reading that
+    //  as the identity hides which box it was.
     if (!box) return "no value box";
-    var meta = fieldMeta(box) || squash(nameOf(box)) || squash(box.tagName);
+    var identity = fieldMeta(box);
+    if (!identity) {
+      identity = squash(box.id || (box.getAttribute && box.getAttribute("name"))) ||
+                 squash(box.tagName) + " field";
+    }
+    var held = squash(box.value);
     var near = [], host = box.parentElement, up, i;
     for (up = 0; up < 3 && host; up++, host = host.parentElement) {
       var buttons = all("button, [role='button'], input[type='button'], input[type='submit']", host);
@@ -1541,7 +1566,8 @@ SCRIPT = r"""
         if (name && near.indexOf(name) === -1) near.push(name);
       }
     }
-    return "typed into: " + String(meta).slice(0, 80) +
+    return "typed into: " + String(identity).slice(0, 80) +
+           (held ? " (holding: " + held.slice(0, 40) + ")" : "") +
            (near.length ? "; buttons nearby: " + near.join(", ").slice(0, 160) : "");
   }
   async function confirmNear(box) {
