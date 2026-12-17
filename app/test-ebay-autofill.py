@@ -93,6 +93,7 @@ class FakeSession:
 
     def enter_editor(self):
         self.calls.append(("enter_editor",))
+        self.enter_problem = "no editor frame"
         return False
 
     def insert_text(self, text):
@@ -455,6 +456,31 @@ class TabTests(unittest.TestCase):
     def test_a_page_with_no_frames_has_no_editor_frame(self):
         tree = {"frameTree": {"frame": {"id": "root",
                                         "url": "https://www.ebay.ca/lstng"}}}
+        self.assertIsNone(af.editor_frame(tree))
+
+    def test_the_only_real_frame_left_is_the_editor(self):
+        #  No draft hint, no editor-shaped words - but one frame that is
+        #  not a sign-in shim or a photo uploader: that one is it.
+        tree = {"frameTree": {
+            "frame": {"id": "root", "url": "https://www.ebay.ca/lstng?x=1"},
+            "childFrames": [
+                {"frame": {"id": "bind",
+                           "url": "https://devicebind.ebay.ca/signin/sub/tt.html"}},
+                {"frame": {"id": "other",
+                           "url": "https://some.other.example/embed"}},
+            ]}}
+        self.assertEqual(af.editor_frame(tree)["frameId"], "other")
+
+    def test_a_page_of_shims_and_blanks_has_no_editor_frame(self):
+        tree = {"frameTree": {
+            "frame": {"id": "root", "url": "https://www.ebay.ca/lstng?x=1"},
+            "childFrames": [
+                {"frame": {"id": "bind",
+                           "url": "https://devicebind.ebay.ca/signin/sub/tt.html"}},
+                {"frame": {"id": "shots",
+                           "url": "https://www.ebay.ca/lstng/picupload?allowedUrl=x"}},
+                {"frame": {"id": "blank", "url": "about:blank"}},
+            ]}}
         self.assertIsNone(af.editor_frame(tree))
 
     def test_no_template_url_is_named_rather_than_opened_anywhere(self):
@@ -865,13 +891,16 @@ class FakeFillTests(unittest.TestCase):
     def test_a_page_that_never_shows_variations_saves_a_snapshot(self):
         responses = {"ready": {"ready": True}, "inVariations": False,
                      "openVariations": {"ok": False, "reason": "nothing visible"}}
-        report, session, _folder = self.run_fill(responses, photos=False)
+        report, session, folder = self.run_fill(responses, photos=False)
         self.assertFalse(report["ok"])
         self.assertIn("Edit variations could not be found", report["error"])
         self.assertEqual(session.snapshot_calls, 1)
         self.assertEqual(report["snapshot"]["controls"][0]["text"], "List item")
-        #  the run looked for the editor's frame before giving up
+        #  the run looked for the editor's frame before giving up, and
+        #  said in the log why each attempt did not stick
         self.assertTrue(any(name == "enter_editor" for name, *_rest in session.calls))
+        text = (Path(folder) / af.LOG_FILE).read_text(encoding="utf-8")
+        self.assertIn("frame entry:", text)
 
     def test_a_grid_that_never_appears_is_reported_as_such(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
@@ -1103,8 +1132,31 @@ class SessionScriptTests(unittest.TestCase):
         session = af.Session(connection, browser="test")
         self.assertFalse(session.enter_editor())
         self.assertIsNone(session.editor_context)
+        self.assertIn("no editor frame", session.enter_problem)
         session.js("1 + 1")
         self.assertEqual(connection.expressions[-1], ("1 + 1", None))
+
+    def test_the_frame_is_entered_once_its_editor_answers(self):
+        #  The fields arrive a beat after the frame does: the gate waits
+        #  for them instead of giving up on the first silence.
+        connection = self.AnswersConnection({"inVariations": [False, False, True]})
+        session = af.Session(connection, browser="test")
+        self.assertTrue(session.enter_editor())
+        self.assertEqual(session.editor_context, 77)
+        self.assertEqual(session.enter_problem, "")
+        polls = [item for item in connection.expressions
+                 if item.startswith("__ac.inVariations")]
+        self.assertEqual(len(polls), 3)
+
+    def test_a_frame_that_never_shows_fields_is_left_with_a_reason(self):
+        connection = self.AnswersConnection({"inVariations": False})
+        session = af.Session(connection, browser="test")
+        self.assertFalse(session.enter_editor())
+        self.assertIsNone(session.editor_context)
+        self.assertIn("showed no fields", session.enter_problem)
+        polls = [item for item in connection.expressions
+                 if item.startswith("__ac.inVariations")]
+        self.assertEqual(len(polls), 6)
 
     class AnswersConnection:
         """A connection that answers each script call from a table."""
@@ -1116,6 +1168,15 @@ class SessionScriptTests(unittest.TestCase):
 
         def call(self, method, params=None, timeout=30.0):
             self.calls.append((method, params))
+            if method == "Page.getFrameTree":
+                return {"frameTree": {
+                    "frame": {"id": "root",
+                              "url": "https://www.ebay.ca/lstng?draftId=42"},
+                    "childFrames": [
+                        {"frame": {"id": "edit",
+                                   "url": "https://bulkedit.ebay.ca/msku?draftId=42"}}]}}
+            if method == "Page.createIsolatedWorld":
+                return {"executionContextId": 77}
             return {}
 
         def evaluate(self, expression, timeout=40.0, context_id=None):
@@ -1124,7 +1185,10 @@ class SessionScriptTests(unittest.TestCase):
                 return False
             match = re.match(r"__ac\.(\w+)\(", expression)
             if match and match.group(1) in self.answers:
-                return self.answers[match.group(1)]
+                answer = self.answers[match.group(1)]
+                if isinstance(answer, list):
+                    return answer.pop(0) if len(answer) > 1 else answer[0]
+                return answer
             return {"ok": True}
 
     def test_a_refused_value_is_typed_again_with_the_browsers_own_keys(self):
