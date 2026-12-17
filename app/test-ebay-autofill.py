@@ -850,7 +850,37 @@ class FakeFillTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("no card choices were entered", report["error"])
         self.assertEqual(report["counts"]["values_failed"], 3)
+        #  every card choice got its second full attempt first
+        self.assertEqual(sum(1 for name, *_rest in session.calls
+                             if name == "addValue"), 6)
         self.assertFalse(any(name == "setCell" for name, *_rest in session.calls))
+
+    def test_a_card_choice_that_misses_the_first_time_is_tried_again(self):
+        #  report-15: right after the template's values were deleted the
+        #  editor did not take the first choices, and took them all later
+        #  in the same run - so a miss gets one more full attempt before
+        #  the run calls it refused.
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "ensureAttribute": {"ok": True},
+                     "addValue": [{"ok": False, "retry": True,
+                                   "reason": "the editor did not accept it"},
+                                  {"ok": False, "retry": True,
+                                   "reason": "the editor did not accept it"},
+                                  {"ok": False, "retry": True,
+                                   "reason": "the editor did not accept it"},
+                                  {"ok": True}, {"ok": True}, {"ok": True}],
+                     "prepareValue": {"ok": True},
+                     "checkValue": {"ok": False, "reason": "not yet"},
+                     "toGrid": {"ok": True}, "setCell": {"ok": True},
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertTrue(report["ok"], report)
+        counts = report["counts"]
+        self.assertEqual(counts["values"], 3)
+        self.assertEqual(counts["values_failed"], 0)
+        self.assertEqual(report["manual"], [])
+        self.assertEqual(sum(1 for name, *_rest in session.calls
+                             if name == "addValue"), 6)
 
     def test_the_editor_being_unnameable_says_what_to_do_by_hand(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
@@ -968,6 +998,23 @@ class FakeFillTests(unittest.TestCase):
         report, _session, _folder = self.run_fill(responses, photos=False)
         self.assertFalse(report["ok"])
         self.assertIn("combinations did not appear", report["error"])
+
+    def test_a_grid_that_does_not_build_is_asked_to_update_variations(self):
+        #  report-15: the grid still held the template's combinations and
+        #  had no row for any value just entered - the page is asked to
+        #  rebuild them before the run gives up on the grid.
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "ensureAttribute": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True, "strategy": "clicked Continue"},
+                     "gridReady": False,
+                     "updateVariations": {"ok": True,
+                                          "clicked": "Update variations"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("combinations did not appear", report["error"])
+        self.assertTrue(any(name == "updateVariations"
+                            for name, *_rest in session.calls))
 
     def test_a_page_that_never_loads_is_named_not_hung_on(self):
         report, _session, _folder = self.run_fill({"ready": {"ready": False}},
@@ -2110,6 +2157,19 @@ function assert(condition, what) {
   assert(result.ok && result.skipped, "the repeat was noticed, not typed twice");
   assert(document.querySelectorAll("#chips li").length === 2, "two chips in the dialog");
 
+  //  Where the page shows a value it cuts a long name short (report-15:
+  //  every card choice that failed the exact match was longer than every
+  //  one that passed, and the cut names were on the page all along): the
+  //  chip holds the start of the name, the run holds all of it.
+  const longName = "#1 The Champs (Frank Robinson / Hank Bauer / Brooks Robinson) 1967 O-Pee-Chee";
+  const cutChip = document.createElement("li");
+  cutChip.textContent = longName.slice(0, 50);
+  document.getElementById("chips").appendChild(cutChip);
+  assert(ac._helpers.hasValue(longName), "a cut chip is the value");
+  assert(!ac._helpers.hasValue("No Such Card Choice 1967 O-Pee-Chee Extra Long Name Here"),
+         "another name is not this value");
+  cutChip.remove();
+
   result = await ac.toGrid("Card One");
   assert(result.ok, "the combinations were opened: " + JSON.stringify(result));
   assert(ac.gridReady("Card One") === true, "the grid is ready");
@@ -2133,6 +2193,27 @@ function assert(condition, what) {
   assert(values.indexOf("12.50") !== -1, "the price input holds 12.50: " + values.join("|"));
   assert(values.indexOf("3") !== -1, "the quantity input holds 3: " + values.join("|"));
 
+  //  The value chip carries the same words as the row and a delete button
+  //  of its own: the grid's row is still the row - the chip's lone button
+  //  must never make it the row the fields are filled in (report-15's
+  //  chips sit in the same list as the words the grid rows carry).
+  const collideChip = document.createElement("li");
+  collideChip.textContent = "Card One";
+  const collideDel = document.createElement("button");
+  collideDel.setAttribute("aria-label", "Remove Card One option");
+  collideDel.textContent = "x";
+  collideChip.appendChild(collideDel);
+  document.getElementById("chips").insertBefore(
+    collideChip, document.getElementById("chips").firstChild);
+  assert(ac.gridReady("Card One") === true, "the chip does not un-ready the grid");
+  result = await ac.setCell("Card One", "sku", "ABC-1");
+  assert(result.ok && result.strategy === "already filled",
+         "the field still goes to the grid row: " + JSON.stringify(result));
+  const chipRow = ac._helpers.rowFor("Card One");
+  assert(chipRow && chipRow !== collideChip && !collideChip.contains(chipRow),
+         "the row is not the chip: " + (chipRow && chipRow.tagName));
+  collideChip.remove();
+
   const fileSelector = ac.fileInput("Card One");
   assert(/^\\[data-ac-mark=/.test(fileSelector), "the photo input is marked: " + fileSelector);
   assert(document.querySelector(fileSelector), "the selector finds the file input");
@@ -2140,6 +2221,25 @@ function assert(condition, what) {
   assert(photoSelector, "the photo control is marked: " + photoSelector);
   result = ac.clickSelector(photoSelector);
   assert(result.ok, "the photo control clicks: " + JSON.stringify(result));
+
+  //  The page keeps the combinations the template had until it is told to
+  //  rebuild them from the values just entered (report-15): "Update
+  //  variations" is that word, and the rebuilt grid answers gridReady.
+  document.getElementById("grid").hidden = true;
+  const updateBtn = document.createElement("button");
+  updateBtn.type = "button";
+  updateBtn.textContent = "Update variations";
+  let updatePressed = 0;
+  updateBtn.addEventListener("click", function () {
+    updatePressed += 1;
+    document.getElementById("grid").hidden = false;
+  });
+  document.getElementById("editor").appendChild(updateBtn);
+  result = await ac.updateVariations("Card One");
+  assert(result.ok && updatePressed === 1,
+         "Update variations was pressed: " + JSON.stringify(result));
+  assert(ac.gridReady("Card One") === true, "the rebuilt grid is ready");
+  updateBtn.remove();
 
   result = ac._helpers.safeClick(document.getElementById("listItem"));
   assert(result.ok === false, "the List item button is refused by the script");
