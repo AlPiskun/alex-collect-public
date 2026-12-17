@@ -418,20 +418,35 @@ def new_tab(port, url, timeout=5.0):
     raise CDPError("The browser would not open a new tab for the template page.")
 
 
-def ensure_tab(port, url):
-    """The tab the fill runs in: a listing editor already open, or a new one.
+def _template_key(url):
+    """The template page's identity: its itemId, when the URL names one."""
+    match = re.search(r"[?&]itemId=(\d+)", str(url or ""))
+    return ("itemId", match.group(1)) if match else None
 
-    A page that already looks like a listing or template editor is used as
-    it stands - navigating a seller's own half-filled draft away from itself
-    would lose work - and anything else gets a fresh tab on the template.
+
+def ensure_tab(port, url):
+    """The tab the fill runs in: the template's own page, or a new one.
+
+    A tab already on the template - opened by hand, or left by an earlier
+    run on the same listing - is used as it stands. Every other page is
+    left alone: a leftover draft from a failed run is not a page to type
+    into (run 12:52 clicked into a dialog that would never load), and
+    navigating a seller's own half-filled draft away from itself would
+    lose work. Each Fill mints a fresh draft anyway, so anything that is
+    not the template gets a new tab on it.
     """
     pages = [t for t in page_targets(port) if t.get("type") == "page"
              and t.get("webSocketDebuggerUrl")]
-    for target in pages:
-        address = str(target.get("url") or "")
-        if "ebay." in address and any(word in address for word in
-                                      ("lstng", "listing", "template", "sell")):
-            return target
+    want = _template_key(url)
+    if want:
+        for target in pages:
+            if _template_key(str(target.get("url") or "")) == want:
+                return target
+    else:
+        for target in pages:
+            address = str(target.get("url") or "")
+            if address and address == url and "ebay." in address:
+                return target
     if not url:
         raise CDPError("No template page to open: set the Variations template URL "
                        "in User Settings (eBay card set handoff).")
@@ -1830,10 +1845,72 @@ SCRIPT = r"""
     if (!notes.length) notes.push("no save found (looked in " + up + " containers)");
     return { el: null, notes: notes };
   }
+  function findAttributeAdds() {
+    //  The attributes' own Add control - the one whose aria-label is
+    //  exactly "Add", not the value row's Add. This is the editor's own
+    //  way to create an attribute: it opens the box the name goes into.
+    return all("button, [role='button']", scopeEl()).filter(function (el) {
+      if (!enabled(el)) return false;
+      var aria = squash(el.getAttribute && el.getAttribute("aria-label"));
+      return /^add$/i.test(aria) && allowed(aria);
+    });
+  }
+  function popupAttributeInput(base) {
+    //  The box inside the popup the Add opens: an attribute-named input
+    //  in a dialog that is not the one the base field lives in. Overlays
+    //  append last, so the newest dialog is asked first.
+    var dialogs = all("[role='dialog'], [aria-modal='true']", scopeEl());
+    for (var i = dialogs.length - 1; i >= 0; i--) {
+      if (!enabled(dialogs[i])) continue;
+      var inputs = textInputs(dialogs[i]);
+      for (var j = 0; j < inputs.length; j++) {
+        var meta = fieldMeta(inputs[j]);
+        if (!/parent-attribute-input|enter a unique attribute/i.test(meta)) continue;
+        if (inputs[j] !== base) return inputs[j];
+      }
+    }
+    return null;
+  }
+  async function pressSaveFor(input, name, saveNotes) {
+    //  Let go of the box first - some forms only take the value on blur -
+    //  then press Save and watch the chips for as long as the round-trip
+    //  can take, twice over. Every step along the way is kept for the
+    //  failure line: a create that fails without saying whether Save was
+    //  found, pressed, or unpressable is a failure nobody can fix from
+    //  the log.
+    blur(input);
+    for (var attempt = 0;
+         attempt < saveTiming.attempts; attempt++) {
+      var pick = findSaveFor(input);
+      if (!pick.el) {
+        for (var n = 0; n < pick.notes.length; n++) {
+          if (saveNotes.indexOf(pick.notes[n]) === -1) saveNotes.push(pick.notes[n]);
+        }
+        break;
+      }
+      var clicked = safeClick(pick.el);
+      saveNotes.push((attempt ? "again " : "") + (clicked.ok
+        ? "clicked '" + squash(nameOf(pick.el)).slice(0, 40) + "' ok"
+        : "click refused: " + squash(clicked.reason || "")));
+      if (!clicked.ok) break;
+      var waited = 0;
+      for (var poll = 0;
+           poll < saveTiming.tries && attributeChips().indexOf(name) === -1;
+           poll++) {
+        await sleep(saveTiming.pollMs);
+        waited += saveTiming.pollMs;
+      }
+      saveNotes.push("waited " + waited + "ms");
+      if (attributeChips().indexOf(name) !== -1) return;
+    }
+  }
   async function ensureAttribute(name) {
     //  The card choices go into their own attribute, not the one the
     //  template arrived with: create it here (or use it, on a listing
     //  that already has it) and say which other attributes were present.
+    //  The editor's own way comes first - its Add opens the box, the name
+    //  is typed into that box, Save commits it - the flow the seller uses
+    //  by hand. An inline row, when there is no Add, types with Enter.
     name = squash(name);
     if (!name) return { ok: false, reason: "empty attribute name" };
     ensureScope();
@@ -1842,65 +1919,40 @@ SCRIPT = r"""
       return { ok: true, existing: true, strategy: "already an attribute",
                others: before.filter(function (other) { return other !== name; }) };
     }
-    var input = newAttributeInput();
-    if (!input) {
-      //  The form may be behind the attributes' own Add control - the one
-      //  whose aria-label is exactly "Add", not the value row's Add.
-      var adds = all("button, [role='button']", scopeEl()).filter(function (el) {
-        if (!enabled(el)) return false;
-        var aria = squash(el.getAttribute && el.getAttribute("aria-label"));
-        return /^add$/i.test(aria) && allowed(aria);
-      });
-      if (adds.length) { safeClick(adds[0]); await sleep(300); input = newAttributeInput(); }
+    var addNotes = [];
+    var adds = findAttributeAdds();
+    if (adds.length) {
+      var pressed = safeClick(adds[0]);
+      addNotes.push(pressed.ok ? "clicked 'Add'"
+                               : "refused: " + squash(pressed.reason || ""));
+      await sleep(saveTiming.enterWaitMs);
     }
+    var base = newAttributeInput();
+    var input = popupAttributeInput(base) || base;
     if (!input) {
       return { ok: false, reason: "no field to create an attribute in (attributes so far: " +
-               (before.join(", ") || "none") + ")" };
+               (before.join(", ") || "none") +
+               (addNotes.length ? "; add: " + addNotes.join(", ") : "") + ")" };
     }
     setNativeValue(input, name);
     try { input.focus(); } catch (e) { /* the browser keeps its own */ }
-    pressEnter(input);
-    await sleep(saveTiming.enterWaitMs);
-    var after = attributeChips();
-    var saveNotes = [];
-    if (after.indexOf(name) === -1) {
-      //  Enter is not always the submit here: the Save that belongs to
-      //  this field is the other way in. Let go of the box first - some
-      //  forms only take the value on blur - then press Save and watch
-      //  the chips for as long as the round-trip can take, twice over.
-      //  Every step along the way is kept for the failure line: a create
-      //  that fails without saying whether Save was found, pressed, or
-      //  unpressable is a failure nobody can fix from the log.
-      blur(input);
-      for (var attempt = 0;
-           attempt < saveTiming.attempts && after.indexOf(name) === -1;
-           attempt++) {
-        var pick = findSaveFor(input);
-        if (!pick.el) {
-          saveNotes = saveNotes.concat(pick.notes);
-          break;
-        }
-        var clicked = safeClick(pick.el);
-        saveNotes.push((attempt ? "again " : "") + (clicked.ok
-          ? "clicked '" + squash(nameOf(pick.el)).slice(0, 40) + "' ok"
-          : "click refused: " + squash(clicked.reason || "")));
-        if (!clicked.ok) break;
-        var waited = 0;
-        for (var poll = 0;
-             poll < saveTiming.tries && after.indexOf(name) === -1;
-             poll++) {
-          await sleep(saveTiming.pollMs);
-          waited += saveTiming.pollMs;
-          after = attributeChips();
-        }
-        saveNotes.push("waited " + waited + "ms");
-      }
+    if (!adds.length) {
+      pressEnter(input);
+      await sleep(saveTiming.enterWaitMs);
     }
+    var saveNotes = [];
+    if (attributeChips().indexOf(name) === -1) {
+      await pressSaveFor(input, name, saveNotes);
+    }
+    var after = attributeChips();
     if (after.indexOf(name) === -1) {
-      return { ok: false, reason: "the attribute did not appear (typed into: " +
-               (fieldMeta(input) || squash(input.tagName)).slice(0, 80) +
-               "; save: " + (saveNotes.join(", ") || "not tried") +
-               "; attributes now: " + (after.join(", ") || "none") + ")" };
+      var parts = ["typed into: " +
+                   (fieldMeta(input) || squash(input.tagName)).slice(0, 80)];
+      if (addNotes.length) parts.push("add: " + addNotes.join(", "));
+      parts.push("save: " + (saveNotes.join(", ") || "not tried"));
+      parts.push("attributes now: " + (after.join(", ") || "none"));
+      return { ok: false,
+               reason: "the attribute did not appear (" + parts.join("; ") + ")" };
     }
     return { ok: true, strategy: "created the attribute",
              others: before.filter(function (other) { return other !== name; }) };

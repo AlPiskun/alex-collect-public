@@ -365,6 +365,35 @@ class TabTests(unittest.TestCase):
         target = af.ensure_tab(port, "https://www.ebay.ca/lstng/template?mode=edit")
         self.assertEqual(target["webSocketDebuggerUrl"], "ws://127.0.0.1/the-template")
 
+    def test_a_leftover_draft_is_never_taken_over(self):
+        #  Run 12:52 readied on the failed run's draft page and clicked
+        #  into a dialog that would never load: a page that is not the
+        #  template is left alone and a new tab opens on the template.
+        port, recorded = self.serve([
+            {"type": "page",
+             "url": "https://www.ebay.ca/lstng?draftId=5289691966500&mode=SellSimilarItem",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/stale"},
+        ])
+        url = "https://www.ebay.ca/sl/list?itemId=800990450322&mode=SellSimilarItem"
+        target = af.ensure_tab(port, url)
+        self.assertEqual(target["webSocketDebuggerUrl"], "ws://127.0.0.1/new")
+        self.assertEqual(target["url"], url)
+        self.assertTrue(any(method in ("PUT", "GET") and path.startswith("/json/new?")
+                            for method, path in recorded), recorded)
+
+    def test_the_template_page_opened_by_hand_is_used_as_it_stands(self):
+        #  "Open the template yourself and run Fill again" still works:
+        #  the same listing's page, in whatever shape eBay left it in.
+        port, _recorded = self.serve([
+            {"type": "page",
+             "url": "https://www.ebay.ca/lstng?itemId=800990450322"
+                    "&mode=SellSimilarItem&bltUuid=x",
+             "webSocketDebuggerUrl": "ws://127.0.0.1/hand"},
+        ])
+        url = "https://www.ebay.ca/sl/list?itemId=800990450322&mode=SellSimilarItem"
+        target = af.ensure_tab(port, url)
+        self.assertEqual(target["webSocketDebuggerUrl"], "ws://127.0.0.1/hand")
+
     def test_a_page_that_is_not_a_listing_gets_a_new_tab_on_the_template(self):
         port, recorded = self.serve([
             {"type": "page", "url": "https://example.com/",
@@ -1648,6 +1677,61 @@ function assert(condition, what) {
   assert(!result.ok && /no save found/.test(result.reason),
          "the failure line says no Save was there: " + result.reason);
   bareRow.remove();
+
+  //  The editor's own way to create an attribute, the flow the seller
+  //  uses by hand: its Add opens the box, the name goes into that box,
+  //  Save commits it - and the Add's box wins over an inline field of
+  //  the same wording.
+  const addState = { pressed: 0 };
+  function addScenarioRow(opts) {
+    const row = document.createElement("div");
+    row.id = opts.id + "-row";
+    const add = document.createElement("button");
+    add.type = "button";
+    add.setAttribute("aria-label", "Add");
+    add.textContent = "+ Add";
+    add.addEventListener("click", function () { addState.pressed += 1; });
+    row.appendChild(add);
+    if (opts.inline) {
+      const inline = document.createElement("input");
+      inline.id = opts.id + "-inline";
+      inline.placeholder = "Enter a unique attribute that helps describe";
+      row.appendChild(inline);
+    }
+    const popup = document.createElement("div");
+    popup.setAttribute("role", "dialog");
+    const box = document.createElement("input");
+    box.id = opts.id + "-box";
+    box.placeholder = "Enter a unique attribute that helps describe";
+    popup.appendChild(box);
+    const save = document.createElement("button");
+    save.type = "button";
+    save.textContent = "Save";
+    save.addEventListener("click", function () {
+      const chip = document.createElement("button");
+      chip.setAttribute("aria-label", "Remove " + opts.name + " attribute");
+      chip.textContent = "Remove";
+      document.getElementById("attrChips").appendChild(chip);
+      box.value = "";
+    });
+    popup.appendChild(save);
+    row.appendChild(popup);
+    document.getElementById("editor").appendChild(row);
+    return row;
+  }
+
+  const popRow = addScenarioRow({ id: "pop", name: "Pop:", inline: true });
+  result = await ac.ensureAttribute("Pop:");
+  assert(result.ok && !result.existing,
+         "the Add's box took the name and Save committed it: " + JSON.stringify(result));
+  assert(addState.pressed === 1,
+         "the attributes' own Add was pressed: " + addState.pressed);
+  assert(!popRow.querySelector("#pop-inline").value,
+         "the name went into the Add's box, not the inline field");
+  const popChip = document.querySelector('[aria-label="Remove Pop: attribute"]');
+  assert(popChip, "the popup's Save created the attribute");
+  popChip.remove();
+  popRow.remove();
 
   timing.pollMs = 400;
   timing.tries = 10;
