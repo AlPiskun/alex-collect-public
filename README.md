@@ -234,7 +234,11 @@ card, then SKU, price and quantity on every row, and up to two
 photos per card downloaded and attached to that card's own row. The script
 searches into embedded frames and open shadow roots the way a person's
 eyes do - eBay's variations editor lives behind glass in one - so the
-dialog's shell and the form inside it are both visible to it. Controls
+dialog's shell and the form inside it are both visible to it. When the
+form is served from another origin, as eBay's is (bulkedit.ebay.ca),
+main-document script cannot reach it at all, so the script moves its own
+conversation into the frame's execution context through the browser's
+debugging protocol and types there. Controls
 are found by what they say rather than by class names, and every click
 passes one rule: the control's words must allow it (edit, add, continue,
 apply) and must not refuse it - `List`, `Publish`, `Submit`, `Review` and

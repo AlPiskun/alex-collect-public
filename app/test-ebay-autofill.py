@@ -91,6 +91,10 @@ class FakeSession:
         self.calls.append(("node_id", selector))
         return "object:%s" % selector
 
+    def enter_editor(self):
+        self.calls.append(("enter_editor",))
+        return False
+
     def set_files(self, files=(), selector=None, backend_node=None, object_id=None):
         self.calls.append(("set_files", selector, backend_node, object_id,
                            tuple(files)))
@@ -412,6 +416,40 @@ class TabTests(unittest.TestCase):
         ])
         self.assertIsNone(af.find_follow_target(port, {"id": "mine"},
                                                 seen={"mine"}))
+
+    def test_the_frame_bound_to_our_draft_is_the_editor(self):
+        tree = {"frameTree": {
+            "frame": {"id": "root",
+                      "url": "https://www.ebay.ca/lstng?draftId=42&mode=SellSimilarItem"},
+            "childFrames": [
+                {"frame": {"id": "bind",
+                           "url": "https://devicebind.ebay.ca/signin/sub/tt.html"}},
+                {"frame": {"id": "edit",
+                           "url": "https://bulkedit.ebay.ca/msku?draftId=42&listingMode=x"}},
+            ]}}
+        self.assertEqual(af.editor_frame(tree)["frameId"], "edit")
+
+    def test_an_editor_shaped_frame_is_found_without_a_draft_hint(self):
+        tree = {"frameTree": {
+            "frame": {"id": "root", "url": "https://www.ebay.ca/lstng/template"},
+            "childFrames": [
+                {"frame": {"id": "edit", "url": "https://bulkedit.ebay.ca/msku?categoryId=1"}},
+            ]}}
+        self.assertEqual(af.editor_frame(tree)["frameId"], "edit")
+
+    def test_a_blank_frame_is_never_the_editor(self):
+        tree = {"frameTree": {
+            "frame": {"id": "root", "url": "https://www.ebay.ca/lstng?draftId=42"},
+            "childFrames": [
+                {"frame": {"id": "blank", "url": "about:blank"}},
+                {"frame": {"id": "blank2", "url": ""}},
+            ]}}
+        self.assertIsNone(af.editor_frame(tree))
+
+    def test_a_page_with_no_frames_has_no_editor_frame(self):
+        tree = {"frameTree": {"frame": {"id": "root",
+                                        "url": "https://www.ebay.ca/lstng"}}}
+        self.assertIsNone(af.editor_frame(tree))
 
     def test_no_template_url_is_named_rather_than_opened_anywhere(self):
         port, _recorded = self.serve([])
@@ -759,6 +797,8 @@ class FakeFillTests(unittest.TestCase):
         self.assertIn("Edit variations could not be found", report["error"])
         self.assertEqual(session.snapshot_calls, 1)
         self.assertEqual(report["snapshot"]["controls"][0]["text"], "List item")
+        #  the run looked for the editor's frame before giving up
+        self.assertTrue(any(name == "enter_editor" for name, *_rest in session.calls))
 
     def test_a_grid_that_never_appears_is_reported_as_such(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
@@ -931,6 +971,67 @@ class SessionScriptTests(unittest.TestCase):
         self.assertEqual(len(connection.expressions), 2)
         self.assertNotIn(af.SCRIPT, connection.expressions)
         self.assertTrue(connection.expressions[1].startswith("__ac.init"))
+
+    class FrameStub:
+        """A connection whose page keeps its editor in a child frame."""
+
+        def __init__(self, frames=True):
+            self.frames = frames
+            self.calls = []
+            self.expressions = []      # (expression, context_id)
+
+        def call(self, method, params=None, timeout=30.0):
+            self.calls.append((method, params))
+            if method == "Page.getFrameTree":
+                if not self.frames:
+                    return {"frameTree": {"frame": {"id": "root",
+                                                    "url": "https://www.ebay.ca/lstng?draftId=42"}}}
+                return {"frameTree": {
+                    "frame": {"id": "root",
+                              "url": "https://www.ebay.ca/lstng?draftId=42"},
+                    "childFrames": [
+                        {"frame": {"id": "edit",
+                                   "url": "https://bulkedit.ebay.ca/msku?draftId=42"}}]}}
+            if method == "Page.createIsolatedWorld":
+                return {"executionContextId": 77}
+            return {}
+
+        def evaluate(self, expression, timeout=30.0, context_id=None):
+            self.expressions.append((expression, context_id))
+            if expression.startswith("typeof __ac"):
+                return False
+            if expression == af.SCRIPT:
+                return None
+            return {"ok": True}
+
+    def test_the_editor_frame_gets_its_own_script_and_context(self):
+        connection = self.FrameStub()
+        session = af.Session(connection, browser="test")
+        self.assertTrue(session.enter_editor())
+        self.assertEqual(session.editor_context, 77)
+        injected = [item for item in connection.expressions
+                    if item[0] == af.SCRIPT]
+        self.assertTrue(injected and injected[0][1] == 77, connection.expressions)
+        init = [item for item in connection.expressions
+                if item[0].startswith("__ac.init")][0]
+        self.assertEqual(init[1], 77)
+        self.assertIn("inFrame", init[0])
+        #  every later call is answered in the frame, and a re-install
+        #  keeps configuring it as the editor's own page
+        session.js("1 + 1")
+        self.assertEqual(connection.expressions[-1], ("1 + 1", 77))
+        session.ensure_script()
+        last = connection.expressions[-1]
+        self.assertEqual(last[1], 77)
+        self.assertIn("inFrame", last[0])
+
+    def test_a_page_with_no_editor_frame_is_left_in_the_top_document(self):
+        connection = self.FrameStub(frames=False)
+        session = af.Session(connection, browser="test")
+        self.assertFalse(session.enter_editor())
+        self.assertIsNone(session.editor_context)
+        session.js("1 + 1")
+        self.assertEqual(connection.expressions[-1], ("1 + 1", None))
 
 
 def node_available():
@@ -1234,6 +1335,13 @@ function assert(condition, what) {
   result = ac._helpers.safeClick(document.getElementById("listItem"));
   assert(result.ok === false, "the List item button is refused by the script");
   assert(!dom.window.__listed, "nothing published by the refusal");
+
+  //  told it is running in the editor's own frame, the script treats the
+  //  page it is on as the editor - that is how a cross-origin frame is
+  //  driven: the script runs *there*, not here
+  ac.init(Object.assign({}, cfg, { inFrame: true }));
+  assert(ac.inVariations(), "inside the frame, the page itself is the editor");
+  ac.init(cfg);
 
   const snapshot = ac.snapshot();
   assert(Array.isArray(snapshot.frames), "the snapshot lists the page's frames");
