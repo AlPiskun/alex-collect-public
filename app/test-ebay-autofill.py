@@ -95,6 +95,12 @@ class FakeSession:
         self.calls.append(("enter_editor",))
         return False
 
+    def insert_text(self, text):
+        self.calls.append(("insert_text", text))
+
+    def press_enter(self):
+        self.calls.append(("press_enter",))
+
     def set_files(self, files=(), selector=None, backend_node=None, object_id=None):
         self.calls.append(("set_files", selector, backend_node, object_id,
                            tuple(files)))
@@ -464,7 +470,8 @@ class PageRuleTests(unittest.TestCase):
         for text in ("Edit variations", "Add variations", "Variations",
                      "Add", "Add variation options", "Continue", "Apply",
                      "Done", "Next", "Save and close", "Edit price",
-                     "Edit quantity"):
+                     "Edit quantity", "Create your own - Cards", "Save",
+                     "Confirm"):
             self.assertTrue(af.click_allowed(text), text)
 
     def test_publishing_controls_are_refused(self):
@@ -789,6 +796,35 @@ class FakeFillTests(unittest.TestCase):
         self.assertIn("in the dialog yourself", report["error"])
         self.assertFalse(any(name == "addValue" for name, *_rest in session.calls))
 
+    def test_a_value_the_editor_refuses_is_typed_again_with_real_keys(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True},
+                     "addValue": {"ok": False, "retry": True,
+                                  "reason": "the editor did not accept the card choice"},
+                     "prepareValue": {"ok": True},
+                     "checkValue": {"ok": True},
+                     "toGrid": {"ok": True}, "setCell": {"ok": True},
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["counts"]["values"], 3)
+        names = [name for name, *_rest in session.calls]
+        self.assertIn("insert_text", names)
+        self.assertIn("press_enter", names)
+        self.assertEqual(names.count("checkValue"), 3)
+
+    def test_a_value_that_went_in_first_time_is_never_typed_twice(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "setAttributeName": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True}, "setCell": {"ok": True},
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertTrue(report["ok"], report)
+        names = [name for name, *_rest in session.calls]
+        self.assertNotIn("insert_text", names)
+        self.assertNotIn("checkValue", names)
+
     def test_a_page_that_never_shows_variations_saves_a_snapshot(self):
         responses = {"ready": {"ready": True}, "inVariations": False,
                      "openVariations": {"ok": False, "reason": "nothing visible"}}
@@ -1033,6 +1069,61 @@ class SessionScriptTests(unittest.TestCase):
         session.js("1 + 1")
         self.assertEqual(connection.expressions[-1], ("1 + 1", None))
 
+    class AnswersConnection:
+        """A connection that answers each script call from a table."""
+
+        def __init__(self, answers):
+            self.answers = answers
+            self.expressions = []
+            self.calls = []
+
+        def call(self, method, params=None, timeout=30.0):
+            self.calls.append((method, params))
+            return {}
+
+        def evaluate(self, expression, timeout=40.0, context_id=None):
+            self.expressions.append(expression)
+            if expression.startswith("typeof __ac"):
+                return False
+            match = re.match(r"__ac\.(\w+)\(", expression)
+            if match and match.group(1) in self.answers:
+                return self.answers[match.group(1)]
+            return {"ok": True}
+
+    def test_a_refused_value_is_typed_again_with_the_browsers_own_keys(self):
+        connection = self.AnswersConnection({
+            "addValue": {"ok": False, "retry": True,
+                         "reason": "the editor did not accept the card choice "
+                                   "(typed into: value)"},
+            "prepareValue": {"ok": True},
+            "checkValue": {"ok": True},
+        })
+        session = af.Session(connection, browser="test")
+        answer = af._trusted_retry(session, session.ac, "Card One",
+                                   {"ok": False, "retry": True,
+                                    "reason": "the editor did not accept the card choice"})
+        self.assertTrue(answer["ok"], answer)
+        methods = [name for name, _params in connection.calls]
+        self.assertIn("Input.insertText", methods)
+        self.assertEqual(methods.count("Input.dispatchKeyEvent"), 2)
+        inserted = [params for name, params in connection.calls
+                    if name == "Input.insertText"][0]
+        self.assertEqual(inserted.get("text"), "Card One")
+
+    def test_a_box_the_browser_cannot_type_into_keeps_the_scripts_own_words(self):
+        connection = self.AnswersConnection({
+            "addValue": {"ok": False, "retry": True,
+                         "reason": "the editor did not accept the card choice "
+                                   "(typed into: name)"},
+            "prepareValue": {"ok": False, "reason": "no value box"},
+        })
+        session = af.Session(connection, browser="test")
+        fallback = {"ok": False, "retry": True,
+                    "reason": "the editor did not accept the card choice (typed into: name)"}
+        answer = af._trusted_retry(session, session.ac, "Card One", fallback)
+        self.assertEqual(answer, fallback)
+        self.assertEqual(connection.calls, [])
+
 
 def node_available():
     return bool(NODE)
@@ -1125,6 +1216,8 @@ FIXTURE = """<!doctype html>
   <input id="attrName" placeholder="Name your variation">
   <input id="valueBox" placeholder="Add a value">
   <button id="addBtn">Add</button>
+  <button id="createOwn" aria-label="Create your own - Cards">+ Create your own - Cards</button>
+  <input id="ownValue" hidden>
   <ul id="chips"></ul>
   <button id="continueBtn">Continue</button>
   <div id="grid" hidden>
@@ -1160,6 +1253,23 @@ FIXTURE = """<!doctype html>
   document.getElementById("addBtn").addEventListener("click", addNow);
   document.getElementById("valueBox").addEventListener("keydown", function (event) {
     if (event.key === "Enter") { event.preventDefault(); addNow(); }
+  });
+  //  This editor's value box has no wording of its own: it belongs to the
+  //  "create your own" control and appears when that control is pressed.
+  document.getElementById("createOwn").addEventListener("click", function () {
+    document.getElementById("ownValue").hidden = false;
+    document.getElementById("ownValue").focus();
+  });
+  document.getElementById("ownValue").addEventListener("keydown", function (event) {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    var box = document.getElementById("ownValue");
+    var value = box.value.trim();
+    if (!value) return;
+    var li = document.createElement("li");
+    li.textContent = value;
+    document.getElementById("chips").appendChild(li);
+    box.value = "";
   });
   document.getElementById("continueBtn").addEventListener("click", function () {
     document.getElementById("grid").hidden = false;
@@ -1343,8 +1453,24 @@ function assert(condition, what) {
   assert(ac.inVariations(), "inside the frame, the page itself is the editor");
   ac.init(cfg);
 
+  //  This editor's value box has no wording - it belongs to the "create
+  //  your own" control, and appears only when that control is pressed.
+  //  With every worded box hidden, the run has to press the control and
+  //  type into the box it reveals.
+  document.getElementById("attrName").hidden = true;
+  document.getElementById("valueBox").hidden = true;
+  result = await ac.addValue("Card Three");
+  assert(result.ok, "the box beside Create your own is found: " + JSON.stringify(result));
+  assert(Array.prototype.some.call(document.querySelectorAll("#chips li"), function (li) {
+    return li.textContent === "Card Three";
+  }), "the card choice landed in the values list");
+  document.getElementById("attrName").hidden = false;
+  document.getElementById("valueBox").hidden = false;
+
   const snapshot = ac.snapshot();
   assert(Array.isArray(snapshot.frames), "the snapshot lists the page's frames");
+  assert(Array.isArray(snapshot.text_inputs),
+         "the snapshot lists every text field the editor can see");
   assert(snapshot.controls.some(function (control) {
     return /Edit variations/.test(control.aria + " " + control.text);
   }), "the snapshot lists the control the run used");

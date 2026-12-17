@@ -106,6 +106,9 @@ ALLOW_CLICK = (
     r"^done$",
     r"^next$",
     r"^save and close$",
+    r"^save\b",
+    r"^confirm$",
+    r"^create\b",
     r"^edit\b",
 )
 
@@ -855,6 +858,29 @@ class Session:
             return False
         return True
 
+    def insert_text(self, text):
+        """Hand the browser text to type wherever the page has focus.
+
+        Page script can only build events of its own; this is text going
+        in through the browser's input pipeline, which is what an editor
+        that ignores synthetic events is waiting for.
+        """
+        self.conn.call("Input.insertText", {"text": str(text)}, timeout=10.0)
+
+    def press_enter(self):
+        """One Enter press, made by the browser itself: keydown, keyup."""
+        self.conn.call("Input.dispatchKeyEvent",
+                       {"type": "keyDown", "key": "Enter", "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                        "nativeVirtualKeyCode": 13,
+                        "text": "\r", "unmodifiedText": "\r"},
+                       timeout=10.0)
+        self.conn.call("Input.dispatchKeyEvent",
+                       {"type": "keyUp", "key": "Enter", "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                        "nativeVirtualKeyCode": 13},
+                       timeout=10.0)
+
     def node_id(self, selector, timeout=15.0):
         """A reference CDP's file APIs accept, for a marked element.
 
@@ -1449,6 +1475,100 @@ SCRIPT = r"""
     }
     return false;
   }
+
+  var KEEPER = /create your own|add (a |an |another |new |your )?(own )?(value|option|choice)/i;
+  function valueBox() {
+    //  The box a new value is typed into. First its own wording; then the
+    //  box that belongs to the "create your own" control - this editor's
+    //  box has no wording at all, only a neighbour - and only then the
+    //  old anywhere-in-the-dialog search.
+    var direct = patternedValueInput(scopeEl());
+    if (direct) return direct;
+    var keepers = clickCandidates(function (name) { return KEEPER.test(name); }, scopeEl());
+    for (var h = 0; h < keepers.length; h++) {
+      var keeper = keepers[h];
+      var host = keeper.parentElement;
+      for (var up = 0; up < 3 && host; up++, host = host.parentElement) {
+        var inner = textInputs(host), after = null;
+        for (var i = 0; i < inner.length; i++) {
+          var meta = fieldMeta(inner[i]);
+          if (/search|filter|title|sku|price|qty|quantity|description|note|comment/i.test(meta)) {
+            continue;
+          }
+          //  The box the control reveals sits with it, after it - an
+          //  input that precedes the control belongs to something else
+          //  (the attribute's name field, say) and is not the box.
+          var follows = 0;
+          try { follows = keeper.compareDocumentPosition(inner[i]); } catch (e) { follows = 0; }
+          if (follows & 4) { after = after || inner[i]; }
+        }
+        if (after) return after;
+      }
+    }
+    return findValueInput(scopeEl());
+  }
+  async function ensureValueBox() {
+    var box = valueBox();
+    if (box) return box;
+    //  The box may be behind its own control: press "create your own" and
+    //  look again - once, and only while there is still no box.
+    var keepers = clickCandidates(function (name) { return KEEPER.test(name); }, scopeEl());
+    if (keepers.length) {
+      var clicked = safeClick(keepers[0]);
+      if (clicked.ok) {
+        await sleep(250);
+        box = valueBox();
+        if (box) return box;
+        var active = document.activeElement;
+        if (active && active.nodeType === 1 &&
+            /^(input|textarea)$/i.test(active.tagName || "") && enabled(active)) {
+          return active;
+        }
+      }
+    }
+    return valueBox();
+  }
+  function boxDiagnosis(box) {
+    //  What the run typed into and what was around it - the line that
+    //  says where the next fix has to look.
+    if (!box) return "no value box";
+    var meta = fieldMeta(box) || squash(nameOf(box)) || squash(box.tagName);
+    var near = [], host = box.parentElement, up, i;
+    for (up = 0; up < 3 && host; up++, host = host.parentElement) {
+      var buttons = all("button, [role='button'], input[type='button'], input[type='submit']", host);
+      for (i = 0; i < buttons.length && near.length < 6; i++) {
+        var name = squash(nameOf(buttons[i]));
+        if (name && near.indexOf(name) === -1) near.push(name);
+      }
+    }
+    return "typed into: " + String(meta).slice(0, 80) +
+           (near.length ? "; buttons nearby: " + near.join(", ").slice(0, 160) : "");
+  }
+  async function confirmNear(box) {
+    //  The button that belongs to the box - Save, Done, "Add value" -
+    //  never a bare "Add": that one belongs to the attributes above and
+    //  opens a dialog of its own.
+    var host = box.parentElement, up;
+    for (up = 0; up < 3 && host; up++, host = host.parentElement) {
+      var named = null, noun = null, bare = null;
+      var buttons = all("button, [role='button'], input[type='button'], input[type='submit']", host);
+      for (var i = 0; i < buttons.length; i++) {
+        var el = buttons[i];
+        if (!enabled(el)) continue;
+        var name = squash(nameOf(el));
+        if (!name || !allowed(name)) continue;
+        if (/^(save|done|confirm|ok)\b/i.test(name)) named = named || el;
+        else if (/^add\s+\S/i.test(name)) noun = noun || el;
+        else if (up === 0 && /^add$/i.test(name)) bare = bare || el;
+      }
+      var pick = named || noun || bare;
+      if (pick) {
+        var clicked = safeClick(pick);
+        if (clicked.ok) return clicked.clicked;
+      }
+    }
+    return "";
+  }
   function gridPresent(sample) {
     var hs = headers(), price = false, quantity = false;
     for (var i = 0; i < hs.length; i++) {
@@ -1547,22 +1667,57 @@ SCRIPT = r"""
     if (!value) return { ok: false, reason: "empty card choice" };
     ensureScope();
     if (hasValue(value)) return { ok: true, skipped: true };
-    var input = findValueInput();
-    if (!input) return { ok: false, reason: "no value box in the variations editor" };
-    setNativeValue(input, value);
-    pressEnter(input);
-    await sleep(90);
-    if (hasValue(value)) return { ok: true, strategy: "typed" };
-    var add = findAddButton(scopeEl());
-    if (add) {
-      var clicked = safeClick(add);
-      if (clicked.ok) await sleep(130);
+    var box = await ensureValueBox();
+    if (!box) return { ok: false, reason: "no value box in the variations editor" };
+    setNativeValue(box, value);
+    pressEnter(box);
+    var took = await waitFor(function () {
+      return hasValue(value) ? true : null;
+    }, 700);
+    if (took) return { ok: true, strategy: "typed" };
+    var confirm = await confirmNear(box);
+    if (confirm) {
+      took = await waitFor(function () { return hasValue(value) ? true : null; }, 700);
+      if (took) return { ok: true, strategy: "button " + confirm };
     }
-    if (hasValue(value)) return { ok: true, strategy: "add button" };
-    blur(input);
-    await sleep(90);
-    if (hasValue(value)) return { ok: true, strategy: "blur" };
-    return { ok: false, reason: "the editor did not accept the card choice" };
+    blur(box);
+    return { ok: false, retry: true,
+             reason: "the editor did not accept the card choice (" +
+                     boxDiagnosis(box) + ")" };
+  }
+  async function prepareValue(value) {
+    //  Focus the box and select whatever is in it, so the browser's own
+    //  typing replaces the text page script could not get accepted.
+    value = squash(value);
+    ensureScope();
+    if (hasValue(value)) return { ok: true, skipped: true };
+    var box = await ensureValueBox();
+    if (!box) return { ok: false, reason: "no value box in the variations editor" };
+    try {
+      box.focus();
+      if (typeof box.select === "function") box.select();
+      else if (box.setSelectionRange) {
+        box.setSelectionRange(0, String(box.value == null ? "" : box.value).length);
+      }
+    } catch (e) { /* the browser keeps its own focus */ }
+    return { ok: true };
+  }
+  async function checkValue(value) {
+    value = squash(value);
+    ensureScope();
+    var took = await waitFor(function () {
+      return hasValue(value) ? true : null;
+    }, 800);
+    if (took) return { ok: true, strategy: "typed" };
+    var box = valueBox();
+    var confirm = box ? await confirmNear(box) : "";
+    if (confirm) {
+      took = await waitFor(function () { return hasValue(value) ? true : null; }, 700);
+      if (took) return { ok: true, strategy: "button " + confirm };
+    }
+    return { ok: false,
+             reason: "the editor did not accept the card choice (" +
+                     boxDiagnosis(box) + ")" };
   }
   async function toGrid(sample) {
     if (gridPresent(sample)) return { ok: true, strategy: "already open", action: "none" };
@@ -1736,14 +1891,29 @@ SCRIPT = r"""
     for (var i = 0; i < pool.length && out.controls.length < 300; i++) {
       var el = pool[i];
       if (!visible(el)) continue;
-      out.controls.push({
+      var entry = {
         tag: el.tagName || "",
         text: textOf(el).slice(0, 60),
         aria: squash(el.getAttribute && el.getAttribute("aria-label")).slice(0, 60),
         ph: squash(el.getAttribute && el.getAttribute("placeholder")).slice(0, 60),
         type: squash(el.type || "")
-      });
+      };
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+        //  What the field is called and what it holds - the difference
+        //  between the value box and a box that only looks like one.
+        entry.name = squash(el.getAttribute && el.getAttribute("name")).slice(0, 40);
+        entry.id = squash(el.id).slice(0, 40);
+        entry.val = squash(el.value).slice(0, 40);
+      }
+      out.controls.push(entry);
     }
+    //  Every text field the editor can see, with the wording that names
+    //  it and what is typed inside - the whole set, past the control cap.
+    out.text_inputs = textInputs(document).slice(0, 40).map(function (el) {
+      return { meta: fieldMeta(el).slice(0, 80),
+               val: squash(el.value).slice(0, 40),
+               focused: document.activeElement === el };
+    });
     out.frames = all("iframe, frame").slice(0, 12).map(function (frame) {
       return {src: squash(frame.getAttribute && frame.getAttribute("src")).slice(0, 120),
               visible: visible(frame)};
@@ -1784,6 +1954,8 @@ SCRIPT = r"""
     gridReady: function (sample) { return gridPresent(sample); },
     setAttributeName: setAttributeName,
     addValue: addValue,
+    prepareValue: prepareValue,
+    checkValue: checkValue,
     toGrid: toGrid,
     setCell: setCell,
     fileInput: fileInput,
@@ -1846,6 +2018,32 @@ def _save_report(report, base):
         return str(path)
     except OSError:
         return ""
+
+
+def _trusted_retry(session, ac, label, fallback):
+    """Type the card choice again through the browser's own input pipeline.
+
+    Page script types with events it builds itself, and some editors only
+    answer events the browser produced. The box is focused and its text
+    selected, the browser inserts the card's name and presses Enter the
+    way a person's typing would, and the page script checks whether it
+    took. Anything the browser refuses to do leaves the first answer - the
+    script's own diagnosis of where it typed - as the one worth reading.
+    """
+    try:
+        prepared = ac("prepareValue", label, timeout=20.0) or {}
+        if not prepared.get("ok"):
+            return fallback
+        session.insert_text(label)
+        session.press_enter()
+        trusted = ac("checkValue", label, timeout=20.0) or {}
+    except Exception:
+        return fallback
+    if trusted.get("ok"):
+        trusted = dict(trusted)
+        trusted.setdefault("strategy", "typed with the browser's own keys")
+        return trusted
+    return fallback
 
 
 def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=None,
@@ -2053,6 +2251,13 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             say("Card choice %d of %d: %s" % (number, len(rows), label))
             try:
                 answer = ac("addValue", label, timeout=60.0) or {}
+                if (not answer.get("ok")) and answer.get("retry"):
+                    #  The editor did not take it from page script. Type it
+                    #  again with the browser's own keys before calling it
+                    #  refused.
+                    trace.write("typing it again with the browser's own keys: %s"
+                                % label)
+                    answer = _trusted_retry(session, ac, label, answer)
             except Exception as exc:
                 answer = {"ok": False, "reason": squash(exc)}
             if answer.get("ok"):
