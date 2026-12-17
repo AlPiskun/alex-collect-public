@@ -1567,9 +1567,11 @@ function assert(condition, what) {
   assert(result.ok && result.existing,
          "still there after the cleanup: " + JSON.stringify(result));
 
-  //  A create that only lands after the Save has been round-tripped:
-  //  the check waits for the chip instead of giving up on one beat.
-  //  The live run at 11:13 died in exactly that gap.
+  //  Creating the attribute against the live page's shape: a Save buried
+  //  under wrappers (run 12:34 found nothing at three containers, with
+  //  the Save plainly there in the snapshot), a Save that answers only
+  //  after a round-trip, a Save that cannot be pressed, and a form with
+  //  no Save at all - each failure line has to say which it met.
   const timing = ac._helpers.saveTiming;
   const originalInput = document.getElementById("msku-custom-parent-attribute-input");
   originalInput.remove();
@@ -1579,25 +1581,42 @@ function assert(condition, what) {
     const box = document.createElement("input");
     box.id = opts.id + "-box";
     box.placeholder = "Enter a unique attribute that helps describe";
-    const save = document.createElement("button");
-    save.type = "button";
-    save.textContent = "Save";
-    if (opts.disabled) save.disabled = true;
-    save.addEventListener("click", function () {
-      if (opts.dead) return;
-      setTimeout(function () {
-        const chip = document.createElement("button");
-        chip.setAttribute("aria-label", "Remove " + opts.name + " attribute");
-        chip.textContent = "Remove";
-        document.getElementById("attrChips").appendChild(chip);
-        box.value = "";
-      }, opts.delay || 0);
-    });
-    row.appendChild(box);
-    row.appendChild(save);
+    let holder = box;
+    for (let d = 0; d < (opts.depth || 0); d++) {
+      const wrap = document.createElement("div");
+      wrap.appendChild(holder);
+      holder = wrap;
+    }
+    row.appendChild(holder);
+    if (!opts.bare) {
+      const save = document.createElement("button");
+      save.type = "button";
+      save.textContent = "Save";
+      if (opts.disabled) save.disabled = true;
+      save.addEventListener("click", function () {
+        if (opts.dead) return;
+        setTimeout(function () {
+          const chip = document.createElement("button");
+          chip.setAttribute("aria-label", "Remove " + opts.name + " attribute");
+          chip.textContent = "Remove";
+          document.getElementById("attrChips").appendChild(chip);
+          box.value = "";
+        }, opts.delay || 0);
+      });
+      row.appendChild(save);
+    }
     document.getElementById("editor").appendChild(row);
     return row;
   }
+
+  const deepRow = scenarioRow({ id: "deep", name: "Deep:", depth: 5 });
+  result = await ac.ensureAttribute("Deep:");
+  assert(result.ok && !result.existing,
+         "a Save above five wrappers is still the field's own: " + JSON.stringify(result));
+  const deepChip = document.querySelector('[aria-label="Remove Deep: attribute"]');
+  assert(deepChip, "the deep Save created the attribute");
+  deepChip.remove();
+  deepRow.remove();
 
   const lateRow = scenarioRow({ id: "late", name: "Late:", delay: 1200 });
   result = await ac.ensureAttribute("Late:");
@@ -1623,6 +1642,12 @@ function assert(condition, what) {
   assert(!result.ok && /not available/.test(result.reason),
          "the failure line names a Save that could not be pressed: " + result.reason);
   offRow.remove();
+
+  const bareRow = scenarioRow({ id: "bare", name: "Bare:", bare: true });
+  result = await ac.ensureAttribute("Bare:");
+  assert(!result.ok && /no save found/.test(result.reason),
+         "the failure line says no Save was there: " + result.reason);
+  bareRow.remove();
 
   timing.pollMs = 400;
   timing.tries = 10;

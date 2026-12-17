@@ -1782,36 +1782,52 @@ SCRIPT = r"""
   //  the poll after each Save press. A save that lands slowly is still a
   //  save - one 700ms check called a success a failure (run 11:13).
   var saveTiming = { enterWaitMs: 400, pollMs: 400, tries: 10, attempts: 2 };
+  var SAVE_SEARCH_DEPTH = 10;
+  function saveCandidate(input, el, notes) {
+    //  One button, tested: after the field, save-worded, allowed, live.
+    //  A button that fails a test is recorded, not dropped - the failure
+    //  line has to say whether there was no Save at all, or a Save that
+    //  could not be pressed.
+    var follow = 0;
+    try { follow = input.compareDocumentPosition(el); } catch (e) { follow = 0; }
+    if (!(follow & 4)) return null;
+    var words = squash(nameOf(el));
+    if (!/^save\b/i.test(words)) return null;
+    if (!allowed(words)) {
+      if (notes.indexOf("refused: " + words) === -1) notes.push("refused: " + words);
+      return null;
+    }
+    if (!enabled(el)) {
+      if (notes.indexOf("'" + words + "' not available") === -1) {
+        notes.push("'" + words + "' not available");
+      }
+      return null;
+    }
+    return { el: el, words: words };
+  }
   function findSaveFor(input) {
-    //  The Save that belongs to this field - the first save-worded button
-    //  after it, in its row or the two containers above. What was seen on
-    //  the way rides along: the failure line has to say whether there was
-    //  no Save at all, or a Save that could not be pressed.
+    //  The Save that belongs to this field. First its own row and the
+    //  containers above it - nearest wins - up to ten levels, because the
+    //  live page nests the field deeper than three (run 12:34 found
+    //  nothing at three, with the Save plainly there in the snapshot).
+    //  If the footer's buttons sit outside the field's branch entirely,
+    //  the first save-worded button after it anywhere in the editor is
+    //  the one - DOM order puts the field's own Save first.
     var notes = [];
     var host = input.parentElement, up;
-    for (up = 0; up < 3 && host; up++, host = host.parentElement) {
+    for (up = 0; up < SAVE_SEARCH_DEPTH && host; up++, host = host.parentElement) {
       var buttons = all("button, [role='button']", host);
       for (var i = 0; i < buttons.length; i++) {
-        var el = buttons[i];
-        var follow = 0;
-        try { follow = input.compareDocumentPosition(el); } catch (e) { follow = 0; }
-        if (!(follow & 4)) continue;
-        var words = squash(nameOf(el));
-        if (!/^save\b/i.test(words)) continue;
-        if (!allowed(words)) {
-          if (notes.indexOf("refused: " + words) === -1) notes.push("refused: " + words);
-          continue;
-        }
-        if (!enabled(el)) {
-          if (notes.indexOf("'" + words + "' not available") === -1) {
-            notes.push("'" + words + "' not available");
-          }
-          continue;
-        }
-        return { el: el, notes: notes };
+        var hit = saveCandidate(input, buttons[i], notes);
+        if (hit) return hit;
       }
     }
-    if (!notes.length) notes.push("no save found");
+    var pool = all("button, [role='button']", scopeEl());
+    for (var j = 0; j < pool.length; j++) {
+      var scoped = saveCandidate(input, pool[j], notes);
+      if (scoped) return scoped;
+    }
+    if (!notes.length) notes.push("no save found (looked in " + up + " containers)");
     return { el: null, notes: notes };
   }
   async function ensureAttribute(name) {
