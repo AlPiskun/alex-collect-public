@@ -1874,13 +1874,21 @@ SCRIPT = r"""
   async function pressSaveFor(input, name, saveNotes) {
     //  Let go of the box first - some forms only take the value on blur -
     //  then press Save and watch the chips for as long as the round-trip
-    //  can take, twice over. Every step along the way is kept for the
-    //  failure line: a create that fails without saying whether Save was
-    //  found, pressed, or unpressable is a failure nobody can fix from
+    //  can take, twice over. The box is re-read before every press: the
+    //  page can clear it behind us (a re-render, a submit that consumed
+    //  it), and a Save on an empty box does nothing at all. Every step is
+    //  kept for the failure line: a create that fails without saying what
+    //  the box held and what the dialog answered cannot be fixed from
     //  the log.
     blur(input);
     for (var attempt = 0;
          attempt < saveTiming.attempts; attempt++) {
+      if (squash(input.value) !== name) {
+        setNativeValue(input, name);
+        try { input.focus(); } catch (e) { /* the browser keeps its own */ }
+        saveNotes.push((attempt ? "again " : "") + "retyped the box before pressing");
+      }
+      var held = squash(input.value);
       var pick = findSaveFor(input);
       if (!pick.el) {
         for (var n = 0; n < pick.notes.length; n++) {
@@ -1890,7 +1898,8 @@ SCRIPT = r"""
       }
       var clicked = safeClick(pick.el);
       saveNotes.push((attempt ? "again " : "") + (clicked.ok
-        ? "clicked '" + squash(nameOf(pick.el)).slice(0, 40) + "' ok"
+        ? "clicked '" + squash(nameOf(pick.el)).slice(0, 40) + "' ok (box held '" +
+          held.slice(0, 24) + "')"
         : "click refused: " + squash(clicked.reason || "")));
       if (!clicked.ok) break;
       var waited = 0;
@@ -1900,7 +1909,8 @@ SCRIPT = r"""
         await sleep(saveTiming.pollMs);
         waited += saveTiming.pollMs;
       }
-      saveNotes.push("waited " + waited + "ms");
+      saveNotes.push("waited " + waited + "ms (box now '" +
+                     squash(input.value).slice(0, 24) + "')");
       if (attributeChips().indexOf(name) !== -1) return;
     }
   }
@@ -1950,6 +1960,21 @@ SCRIPT = r"""
                    (fieldMeta(input) || squash(input.tagName)).slice(0, 80)];
       if (addNotes.length) parts.push("add: " + addNotes.join(", "));
       parts.push("save: " + (saveNotes.join(", ") || "not tried"));
+      var connected = false;
+      try { connected = !!input.isConnected; } catch (e) { connected = false; }
+      var host = null;
+      try {
+        host = input.closest &&
+               input.closest("[role='dialog'], [aria-modal='true']");
+      } catch (e) { host = null; }
+      parts.push("box: '" + squash(input.value).slice(0, 24) + "' " +
+                 (connected ? "connected" : "gone") +
+                 (host ? ", in the dialog" : ""));
+      var said = "";
+      try {
+        if (host && visible(host)) said = squash(textOf(host)).slice(0, 400);
+      } catch (e) { said = ""; }
+      if (said) parts.push("dialog says: \"" + said + "\"");
       parts.push("attributes now: " + (after.join(", ") || "none"));
       return { ok: false,
                reason: "the attribute did not appear (" + parts.join("; ") + ")" };

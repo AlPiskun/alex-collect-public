@@ -1610,13 +1610,27 @@ function assert(condition, what) {
     const box = document.createElement("input");
     box.id = opts.id + "-box";
     box.placeholder = "Enter a unique attribute that helps describe";
+    if (opts.clears) {
+      //  The page wiping the box behind us, as run 13:33 left it: a Save
+      //  pressed on an empty box does nothing.
+      box.addEventListener("input", function () {
+        setTimeout(function () { box.value = ""; }, 0);
+      });
+    }
     let holder = box;
     for (let d = 0; d < (opts.depth || 0); d++) {
       const wrap = document.createElement("div");
       wrap.appendChild(holder);
       holder = wrap;
     }
-    row.appendChild(holder);
+    const host = document.createElement("div");
+    if (opts.dialog) {
+      host.setAttribute("role", "dialog");
+      const note = document.createElement("p");
+      note.textContent = opts.dialogText || "";
+      host.appendChild(note);
+    }
+    host.appendChild(holder);
     if (!opts.bare) {
       const save = document.createElement("button");
       save.type = "button";
@@ -1624,6 +1638,7 @@ function assert(condition, what) {
       if (opts.disabled) save.disabled = true;
       save.addEventListener("click", function () {
         if (opts.dead) return;
+        if (opts.clears && !box.value) return;   // an empty box creates nothing
         setTimeout(function () {
           const chip = document.createElement("button");
           chip.setAttribute("aria-label", "Remove " + opts.name + " attribute");
@@ -1632,8 +1647,9 @@ function assert(condition, what) {
           box.value = "";
         }, opts.delay || 0);
       });
-      row.appendChild(save);
+      host.appendChild(save);
     }
+    row.appendChild(host);
     document.getElementById("editor").appendChild(row);
     return row;
   }
@@ -1659,11 +1675,17 @@ function assert(condition, what) {
   timing.pollMs = 20;
   timing.tries = 3;
   timing.attempts = 1;
-  const deadRow = scenarioRow({ id: "dead", name: "Never:", dead: true });
+  const deadRow = scenarioRow({ id: "dead", name: "Never:", dead: true,
+                                dialog: true, dialogText: "That name is taken." });
   result = await ac.ensureAttribute("Never:");
   assert(!result.ok, "a save that does nothing fails: " + JSON.stringify(result));
-  assert(/save: clicked 'Save' ok/.test(result.reason),
-         "the failure line says the Save was pressed: " + result.reason);
+  assert(/save: clicked 'Save' ok \(box held 'Never:'\)/.test(result.reason),
+         "the failure line says the Save was pressed and what the box held: " +
+         result.reason);
+  assert(/box: 'Never:' connected, in the dialog/.test(result.reason),
+         "the failure line says where the box ended up: " + result.reason);
+  assert(/dialog says: "[^"]*That name is taken/.test(result.reason),
+         "the failure line quotes what the dialog answered: " + result.reason);
   deadRow.remove();
 
   const offRow = scenarioRow({ id: "off", name: "Off:", disabled: true });
@@ -1671,6 +1693,19 @@ function assert(condition, what) {
   assert(!result.ok && /not available/.test(result.reason),
          "the failure line names a Save that could not be pressed: " + result.reason);
   offRow.remove();
+
+  //  The page clears the box between the typing and the press (run
+  //  13:33's empty box): the name is typed again before Save, or the
+  //  press lands on nothing.
+  const wipeRow = scenarioRow({ id: "wipe", name: "Wipe:", clears: true });
+  result = await ac.ensureAttribute("Wipe:");
+  assert(result.ok && !result.existing,
+         "a box cleared behind us is typed into again before the press: " +
+         JSON.stringify(result));
+  const wipeChip = document.querySelector('[aria-label="Remove Wipe: attribute"]');
+  assert(wipeChip, "the retyped name reached Save");
+  wipeChip.remove();
+  wipeRow.remove();
 
   const bareRow = scenarioRow({ id: "bare", name: "Bare:", bare: true });
   result = await ac.ensureAttribute("Bare:");
