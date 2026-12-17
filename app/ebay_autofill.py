@@ -455,6 +455,40 @@ def find_follow_target(port, current=None, seen=()):
     return None
 
 
+def editor_frame(frame_tree):
+    """The frame the variations editor is served in, from a ``Page.getFrameTree``.
+
+    The editor is not in the top document, and not always same-origin -
+    eBay serves it from ``bulkedit.ebay.ca`` inside the dialog - so the
+    frame is chosen by what it is bound to: the same draft as the page we
+    are on, or an editor-shaped URL. Blank frames are never it.
+    """
+    frames = []
+
+    def walk(node):
+        frame = (node or {}).get("frame") or {}
+        if frame.get("id"):
+            frames.append((str(frame["id"]), str(frame.get("url") or "")))
+        for child in (node or {}).get("childFrames") or []:
+            walk(child)
+
+    walk((frame_tree or {}).get("frameTree") or {})
+    if len(frames) < 2:
+        return None
+    root_url = frames[0][1]
+    hint = re.search(r"draftId=\d+", root_url or "")
+    hint = hint.group(0) if hint else ""
+    others = [(fid, url) for fid, url in frames[1:]
+              if url and url not in ("about:blank", "about:srcdoc")]
+    for fid, url in others:              # bound to the same draft: ours
+        if hint and hint in url:
+            return {"frameId": fid, "url": url}
+    for fid, url in others:              # editor-shaped, whatever the draft
+        if any(word in url for word in ("bulkedit", "msku", "variation")):
+            return {"frameId": fid, "url": url}
+    return None
+
+
 def follow_page(session):
     """Attach to the page a click opened in a new tab; ``None`` when there is none.
 
@@ -686,12 +720,17 @@ class Connection:
                     return message.get("params") or {}
                 self.events.append(message)
 
-    def evaluate(self, expression, timeout=30.0):
-        """Run ``expression`` in the page and bring its value back."""
-        result = self.call("Runtime.evaluate",
-                           {"expression": expression, "returnByValue": True,
-                            "awaitPromise": True, "userGesture": True},
-                           timeout=timeout)
+    def evaluate(self, expression, timeout=30.0, context_id=None):
+        """Run ``expression`` in the page and bring its value back.
+
+        ``context_id`` asks for a specific execution context - the frame
+        the editor is served in, when that is not the top document.
+        """
+        params = {"expression": expression, "returnByValue": True,
+                  "awaitPromise": True, "userGesture": True}
+        if context_id is not None:
+            params["contextId"] = int(context_id)
+        result = self.call("Runtime.evaluate", params, timeout=timeout)
         details = result.get("exceptionDetails")
         if details:
             text = ((details.get("exception") or {}).get("description")
@@ -699,17 +738,18 @@ class Connection:
             raise CDPError("On the eBay page: %s" % squash(text)[:300])
         return (result.get("result") or {}).get("value")
 
-    def evaluate_node(self, expression, timeout=30.0):
+    def evaluate_node(self, expression, timeout=30.0, context_id=None):
         """Run ``expression`` and bring back the page's own reference to it.
 
         A selector string can only be resolved against the top document;
         CDP's file APIs take this reference instead, and it points at the
         element wherever the script found it - embedded frame and all.
         """
-        result = self.call("Runtime.evaluate",
-                           {"expression": expression, "returnByValue": False,
-                            "awaitPromise": True, "userGesture": True},
-                           timeout=timeout)
+        params = {"expression": expression, "returnByValue": False,
+                  "awaitPromise": True, "userGesture": True}
+        if context_id is not None:
+            params["contextId"] = int(context_id)
+        result = self.call("Runtime.evaluate", params, timeout=timeout)
         details = result.get("exceptionDetails")
         if details:
             text = ((details.get("exception") or {}).get("description")
@@ -728,8 +768,20 @@ class Session:
         self.conn = conn
         self.browser = browser
         self.target = target or {}
+        #: The execution context of the editor's frame, once entered; every
+        #: later call is answered there instead of in the top document.
+        self.editor_context = None
 
     def js(self, expression, timeout=40.0):
+        if self.editor_context is not None:
+            try:
+                return self.conn.evaluate(expression, timeout=timeout,
+                                          context_id=self.editor_context)
+            except CDPError:
+                #  The frame navigated and took the context with it: the
+                #  next call starts from the top document again, and the
+                #  next attempt at enter_editor picks the frame up afresh.
+                self.editor_context = None
         return self.conn.evaluate(expression, timeout=timeout)
 
     def ac(self, name, *args, timeout=45.0):
@@ -752,8 +804,56 @@ class Session:
             present = False
         if not present:
             self.js(SCRIPT, timeout=25.0)
-        return self.ac("init", {"allow": list(ALLOW_CLICK),
-                                "forbid": list(FORBIDDEN_CLICK)})
+        options = {"allow": list(ALLOW_CLICK), "forbid": list(FORBIDDEN_CLICK)}
+        if self.editor_context is not None:
+            #  Running inside the editor's frame: the page it is on IS the
+            #  editor, and every search should treat it as the scope.
+            options["inFrame"] = True
+        return self.ac("init", options)
+
+    def enter_editor(self):
+        """Move every later call into the frame the editor is served in.
+
+        The dialog's form arrives from another origin (bulkedit.ebay.ca),
+        so page script in the top document sees the shell and none of the
+        fields - ``contentDocument`` is null across origins. CDP has no
+        such limit: the frame gets its own execution context, the script
+        is installed in it, and from then on every call is answered there.
+        """
+        if self.editor_context is not None:
+            try:
+                self.conn.evaluate("true", timeout=5.0,
+                                   context_id=self.editor_context)
+                return True
+            except CDPError:
+                self.editor_context = None   # the frame navigated; start over
+        tree = self.conn.call("Page.getFrameTree", timeout=10.0)
+        picked = editor_frame(tree)
+        if not picked:
+            return False
+        world = self.conn.call("Page.createIsolatedWorld",
+                               {"frameId": picked["frameId"],
+                                "worldName": "alexcollect"},
+                               timeout=10.0)
+        context = (world or {}).get("executionContextId")
+        if context is None:
+            return False
+        self.editor_context = int(context)
+        try:
+            self.js(SCRIPT, timeout=25.0)
+            self.ac("init", {"allow": list(ALLOW_CLICK),
+                             "forbid": list(FORBIDDEN_CLICK),
+                             "inFrame": True})
+            #  Only stay if the editor is actually in there: a frame whose
+            #  form has not rendered yet must not take over the calls -
+            #  the top document still has the button that opens it.
+            if not self.ac("inVariations", timeout=10.0):
+                self.editor_context = None
+                return False
+        except CDPError:
+            self.editor_context = None
+            return False
+        return True
 
     def node_id(self, selector, timeout=15.0):
         """A reference CDP's file APIs accept, for a marked element.
@@ -763,7 +863,8 @@ class Session:
         """
         try:
             return self.conn.evaluate_node("__ac.node(%s)" % json.dumps(selector),
-                                           timeout=timeout)
+                                           timeout=timeout,
+                                           context_id=self.editor_context)
         except CDPError:
             return None
 
@@ -1250,6 +1351,12 @@ SCRIPT = r"""
     if (state.scope && attached(state.scope) && textInputs(state.scope).length) {
       return state.scope;
     }
+    //  Told it lives in the editor's frame: this page is the editor, once
+    //  its fields have rendered - and not a moment before.
+    if (cfg.inFrame && textInputs(document).length) {
+      state.scope = document;
+      return state.scope;
+    }
     state.scope = currentDialog();
     return state.scope;
   }
@@ -1659,7 +1766,9 @@ SCRIPT = r"""
     init: function (options) {
       cfg = options || { allow: [], forbid: [] };
       compile();
-      state.scope = null;
+      //  Inside the editor's own frame the page it is on IS the editor:
+      //  there is no dialog to find, and the scope is the whole page.
+      state.scope = cfg.inFrame ? document : null;
       state.marks = 0;
       return true;
     },
@@ -1907,8 +2016,19 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                         except Exception:
                             pass
                         continue
-                if clicks >= 5:
-                    break
+            #  Nothing new on top: the editor may be in an embedded frame
+            #  the top document cannot reach into (another origin - the
+            #  shell is ours, the fields are not). CDP can; go there.
+            try:
+                in_frame = session.enter_editor()
+            except Exception:
+                in_frame = False
+            if in_frame:
+                trace.write("the editor is served in the page's embedded frame")
+                say("Typing into the editor's own frame…")
+                continue
+            if clicked.get("ok") and clicks >= 5:
+                break
             sleep(OPEN_INTERVAL)
         if not opened:
             try:
