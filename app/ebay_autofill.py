@@ -2016,9 +2016,20 @@ SCRIPT = r"""
     var pool = all("button, [role='button']", root), out = [];
     for (var i = 0; i < pool.length; i++) {
       var label = squash(pool[i].getAttribute && pool[i].getAttribute("aria-label"));
-      if (OPTION_REMOVE.test(label) && visible(pool[i])) out.push(pool[i]);
+      if (OPTION_REMOVE.test(label) && enabled(pool[i])) out.push(pool[i]);
     }
     return out;
+  }
+  function dormantIn(root) {
+    //  A "Remove ... option" control that exists but cannot be
+    //  pressed yet: the attribute's own controls, behind whatever
+    //  state hides them.
+    var pool = all("button, [role='button']", root);
+    for (var i = 0; i < pool.length; i++) {
+      var label = squash(pool[i].getAttribute && pool[i].getAttribute("aria-label"));
+      if (OPTION_REMOVE.test(label) && !enabled(pool[i])) return true;
+    }
+    return false;
   }
   function optionRemoveButtons(name) {
     //  Every visible control that deletes one value of THIS attribute,
@@ -2037,7 +2048,7 @@ SCRIPT = r"""
     for (var i = 0; i < pool.length; i++) {
       var label = squash(pool[i].getAttribute && pool[i].getAttribute("aria-label"));
       if (OPTION_REMOVE.test(label)) {
-        if (visible(pool[i])) total++;
+        if (enabled(pool[i])) total++;
         continue;
       }
       if (named.test(label)) { keeper = true; roots.push(pool[i]); }
@@ -2051,6 +2062,27 @@ SCRIPT = r"""
           return { buttons: found, host: host, total: total,
                    keeper: keeper, header: header };
         }
+        //  The controls are in this host but not pressable - behind a
+        //  dialog or hidden state. Climbing higher would leave this
+        //  attribute's own panel for a shared ancestor holding every
+        //  attribute's values (the sweep the fixture proved with a
+        //  stray): stop here, and the door sequence opens the panel
+        //  before this search runs again.
+        if (dormantIn(host)) break;
+      }
+    }
+    //  Last: an open dialog's own contents - the panel that revealed
+    //  the controls (run 15:41's refusal is what sent this search
+    //  here). The scope's own shell is never that panel: it holds the
+    //  whole editor, and treating it as the container would sweep
+    //  every attribute's values (the fixture proved it with a stray).
+    var dlgs = openDialogs();
+    for (var d = 0; d < dlgs.length; d++) {
+      if (dlgs[d] === scopeEl()) continue;
+      var inDialog = optionRemovesIn(dlgs[d]);
+      if (inDialog.length) {
+        return { buttons: inDialog, host: dlgs[d], total: total,
+                 keeper: keeper, header: header };
       }
     }
     return { buttons: [], host: null, total: total, keeper: keeper, header: header };
@@ -2093,15 +2125,78 @@ SCRIPT = r"""
     name = squash(name);
     if (!name) return { ok: false, reason: "empty attribute name" };
     ensureScope();
+    var notes = [];
+    var doorBaseline = openDialogs();
+    var openedDoor = false;
     var probe = optionRemoveButtons(name);
+    //  The controls can be behind the panel's own opener. The run
+    //  presses "+ Add" - the words that showed all 44 of them on the
+    //  live page (runs 13:33 and 14:02) - and looks again; the user
+    //  confirmed these are the x's on each card button.
     if (!probe.buttons.length) {
-      return { ok: false, reason: "no delete controls for the values of '" + name +
+      var adds = findAttributeAdds();
+      if (adds.length) {
+        var pressed = safeClick(adds[0]);
+        if (pressed.ok) {
+          openedDoor = true;
+          notes.push("pressed 'Add'");
+        } else {
+          notes.push("pressing 'Add' refused: " + squash(pressed.reason || ""));
+        }
+      } else {
+        notes.push("no 'Add' control to open the panel with");
+      }
+      for (var d1 = 0; d1 < 8 && !probe.buttons.length; d1++) {
+        await sleep(250);
+        probe = optionRemoveButtons(name);
+      }
+      if (probe.buttons.length) {
+        notes.push(probe.buttons.length + " delete controls appeared after 'Add'");
+      }
+    }
+    //  Still hidden: the sequence the live page answered to next - the
+    //  name typed into the box and Save pressed (the same presses runs
+    //  13:33/14:02 made). The name is this attribute's own, so on a
+    //  listing that already has it the press cannot create anything.
+    if (!probe.buttons.length) {
+      var base = newAttributeInput();
+      var input = popupAttributeInput(base) || base;
+      if (input) {
+        setNativeValue(input, name);
+        try { input.focus(); } catch (e) { /* the browser keeps its own */ }
+        notes.push("typed '" + name.slice(0, 24) + "' into " +
+                   (fieldMeta(input) || "the name box").slice(0, 40));
+        var pick = findSaveFor(input);
+        if (pick.el) {
+          var saved = safeClick(pick.el);
+          if (saved.ok) notes.push("pressed 'Save'");
+          else notes.push("pressing 'Save' refused: " + squash(saved.reason || ""));
+        } else {
+          notes.push("no Save for the name box" +
+                     (pick.notes.length ? " (" + pick.notes.join(", ") + ")" : ""));
+        }
+      } else {
+        notes.push("no box to type the name into");
+      }
+      for (var d2 = 0; d2 < 8 && !probe.buttons.length; d2++) {
+        await sleep(250);
+        probe = optionRemoveButtons(name);
+      }
+      if (probe.buttons.length) {
+        notes.push(probe.buttons.length + " delete controls appeared after Save");
+      }
+    }
+    if (!probe.buttons.length) {
+      return { ok: false, notes: notes,
+               reason: "no delete controls for the values of '" + name +
               "' (" + (probe.keeper ? "the 'Create your own - " + name +
                         "' row is there"
                       : "no 'Create your own - " + name + "' row") +
               "; " + (probe.header ? "its header is there"
                                   : "no 'Remove " + name + " attribute' header") +
-              "; " + probe.total + " visible 'Remove ... option' buttons on the page)" };
+              "; " + probe.total + " visible 'Remove ... option' buttons on the page" +
+              (notes.length ? "; " + notes.join("; ") : "") +
+              "; attributes now: " + (attributeChips().join(", ") || "none") + ")" };
     }
     //  The container found here is the attribute's own panel, and it is
     //  kept: re-climbing from the keeper on every round would walk past
@@ -2113,7 +2208,7 @@ SCRIPT = r"""
       var hit = OPTION_REMOVE.exec(squash(el.getAttribute("aria-label")));
       return hit ? hit[1] : "";
     }).filter(Boolean);
-    var removed = [], notes = [];
+    var removed = [];
     while (removed.length < 150) {
       var buttons;
       if (panel && panel.isConnected) {
@@ -2130,6 +2225,7 @@ SCRIPT = r"""
       var value = hit ? hit[1] : label;
       if (!enabled(target)) {
         return { ok: false, removed: removed.length, values: removed.slice(0, 8),
+                 notes: notes,
                  reason: "the delete control for '" + value.slice(0, 40) +
                          "' is not pressable (" + removed.length +
                          " deleted so far)" };
@@ -2139,6 +2235,7 @@ SCRIPT = r"""
         target.click();
       } catch (e) {
         return { ok: false, removed: removed.length, values: removed.slice(0, 8),
+                 notes: notes,
                  reason: "pressing the delete control for '" + value.slice(0, 40) +
                          "' failed: " + squash(e) };
       }
@@ -2155,7 +2252,7 @@ SCRIPT = r"""
         gone = true;
         for (var c = 0; c < check.length; c++) {
           var seenLabel = squash(check[c].getAttribute && check[c].getAttribute("aria-label"));
-          if (seenLabel === label && visible(check[c])) {
+          if (seenLabel === label && enabled(check[c])) {
             gone = false;
             break;
           }
@@ -2180,6 +2277,7 @@ SCRIPT = r"""
           if (any.length) said = squash(textOf(any[0])).slice(0, 400);
         }
         return { ok: false, removed: removed.length, values: removed.slice(0, 8),
+                 notes: notes,
                  reason: "'" + value.slice(0, 40) + "' is still listed after its " +
                          "delete control was pressed" +
                          (said ? " (the page said: \"" + said + "\")"
@@ -2197,7 +2295,7 @@ SCRIPT = r"""
     for (var s = 0; s < seen.length; s++) {
       var wanted = "Remove " + seen[s] + " option";
       for (var p = 0; p < pool.length; p++) {
-        if (visible(pool[p]) &&
+        if (enabled(pool[p]) &&
             squash(pool[p].getAttribute && pool[p].getAttribute("aria-label")) === wanted) {
           left.push(seen[s]);
           break;
@@ -2206,9 +2304,30 @@ SCRIPT = r"""
     }
     if (left.length) {
       return { ok: false, removed: removed.length, values: removed.slice(0, 8),
+               notes: notes,
                reason: "'" + left.slice(0, 3).join("', '") + "' still " +
                        (left.length > 1 ? "have" : "has") + " a delete control after " +
                        removed.length + " were deleted - the list did not end" };
+    }
+    //  If this run opened the panel, this run closes it - with the
+    //  dialog's own Cancel, pressed raw (as removeAttribute presses its
+    //  own): the click rule refuses "Cancel" by wording, and the exact
+    //  match inside the dialog our Add opened is the authorization. A
+    //  panel that was already open stays as it was found.
+    if (openedDoor) {
+      var closing = freshDialogs(doorBaseline);
+      for (var f = 0; f < closing.length; f++) {
+        var cancels = all("button, [role='button']", closing[f]);
+        for (var k = 0; k < cancels.length; k++) {
+          if (!enabled(cancels[k])) continue;
+          if (/^cancel$/i.test(squash(nameOf(cancels[k])))) {
+            try { cancels[k].click(); } catch (e) { /* noted below either way */ }
+            notes.push("closed the panel with 'Cancel'");
+            break;
+          }
+        }
+      }
+      await sleep(400);
     }
     return { ok: true, removed: removed.length, values: removed.slice(0, 8),
              notes: notes };

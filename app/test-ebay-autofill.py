@@ -1697,7 +1697,11 @@ function assert(condition, what) {
   assert(dom.window.__legacyGone === true, "its control was pressed");
 
   //  No container that names the attribute: a stray delete control
-  //  elsewhere on the page is reported, never pressed.
+  //  elsewhere on the page is reported, never pressed. The name box is
+  //  hidden for this one: the door sequence would type into it and the
+  //  page would answer with an attribute chip whose header climbs to
+  //  the whole editor - the trail has to be testable without that
+  //  side effect.
   const strayPanel = document.createElement("div");
   strayPanel.id = "strayPanel";
   const strayDel = document.createElement("button");
@@ -1706,15 +1710,150 @@ function assert(condition, what) {
   strayDel.textContent = "x";
   strayPanel.appendChild(strayDel);
   editor.appendChild(strayPanel);
+  const nameBox = document.getElementById("msku-custom-parent-attribute-input");
+  nameBox.hidden = true;
   result = await ac.clearOptions("Nothing");
+  nameBox.hidden = false;
   assert(!result.ok, "without a container that names it, nothing is swept: " +
          JSON.stringify(result));
   assert(result.reason.indexOf("no delete controls") === 0,
          "the refusal says what was missing: " + result.reason);
   assert(result.reason.indexOf("visible 'Remove ... option' buttons") !== -1,
          "and how many delete controls were seen: " + result.reason);
+  assert(result.reason.indexOf("no 'Add' control") !== -1 &&
+         result.reason.indexOf("no box to type the name into") !== -1,
+         "both doors tried and both refused are in the trail: " + result.reason);
   assert(!!document.querySelector('[aria-label="Remove Stray option"]'),
          "the stray control was never pressed");
+
+  //  The live page keeps its delete controls behind the panel's own
+  //  opener: with none visible the run presses "+ Add" - the words
+  //  that showed all 44 on the live page - and closes what it opened
+  //  with that dialog's own Cancel once the values are gone.
+  const hiddenPanel = document.createElement("div");
+  hiddenPanel.id = "hiddenPanel";
+  const hiddenKeeper = document.createElement("button");
+  hiddenKeeper.setAttribute("aria-label", "Create your own - Hidden");
+  hiddenKeeper.textContent = "+ Create your own - Hidden";
+  hiddenPanel.appendChild(hiddenKeeper);
+  const hiddenDlg = document.createElement("div");
+  hiddenDlg.setAttribute("role", "dialog");
+  hiddenDlg.hidden = true;
+  const hiddenNote = document.createElement("p");
+  hiddenNote.textContent = "Add variation attribute";
+  hiddenDlg.appendChild(hiddenNote);
+  const hiddenCancel = document.createElement("button");
+  hiddenCancel.type = "button";
+  hiddenCancel.textContent = "Cancel";
+  hiddenCancel.addEventListener("click", function () {
+    dom.window.__doorClosed = true;
+    hiddenDlg.hidden = true;
+  });
+  hiddenDlg.appendChild(hiddenCancel);
+  for (const value of ["Gone One", "Gone Two"]) {
+    const del = document.createElement("button");
+    del.className = "optDel";
+    del.setAttribute("aria-label", "Remove " + value + " option");
+    del.textContent = "x";
+    del.addEventListener("click", function () {
+      dom.window.__hiddenGone = (dom.window.__hiddenGone || []);
+      dom.window.__hiddenGone.push(value);
+      del.remove();
+    });
+    hiddenDlg.appendChild(del);
+  }
+  hiddenPanel.appendChild(hiddenDlg);
+  editor.appendChild(hiddenPanel);
+  const addOpener = document.createElement("button");
+  addOpener.setAttribute("aria-label", "Add");
+  addOpener.textContent = "+ Add";
+  addOpener.addEventListener("click", function () {
+    dom.window.__addPressed = (dom.window.__addPressed || 0) + 1;
+    hiddenDlg.hidden = false;
+  });
+  editor.appendChild(addOpener);
+  result = await ac.clearOptions("Hidden");
+  assert(result.ok && result.removed === 2,
+         "the panel's opener revealed the controls: " + JSON.stringify(result));
+  assert(dom.window.__addPressed === 1, "'+ Add' was pressed exactly once");
+  assert(dom.window.__hiddenGone.join(",") === "Gone One,Gone Two",
+         "the page's own controls were pressed, in order");
+  assert(dom.window.__doorClosed === true,
+         "the panel was closed with its own Cancel");
+  assert(result.notes && result.notes.join(" ").indexOf("'Add'") !== -1,
+         "the opener is in the log: " + JSON.stringify(result.notes));
+  hiddenPanel.remove();
+  addOpener.remove();
+
+  //  ...and when the opener alone is not enough, the sequence the
+  //  live page answered to next: the name typed into the box and Save
+  //  pressed (the presses runs 13:33/14:02 made).
+  const latePanel = document.createElement("div");
+  latePanel.id = "latePanel";
+  const lateKeeper = document.createElement("button");
+  lateKeeper.setAttribute("aria-label", "Create your own - Late");
+  lateKeeper.textContent = "+ Create your own - Late";
+  latePanel.appendChild(lateKeeper);
+  const lateDel = document.createElement("button");
+  lateDel.className = "optDel";
+  lateDel.setAttribute("aria-label", "Remove Hidden Value option");
+  lateDel.textContent = "x";
+  lateDel.hidden = true;
+  lateDel.addEventListener("click", function () {
+    dom.window.__lateGone = true;
+    lateDel.remove();
+  });
+  latePanel.appendChild(lateDel);
+  const lateHost = document.createElement("div");
+  lateHost.id = "lateHost";
+  const lateBox = document.createElement("input");
+  lateBox.id = "lateBox";
+  lateBox.placeholder = "Enter a unique attribute that helps describe how your items vary";
+  const lateSave = document.createElement("button");
+  lateSave.type = "button";
+  lateSave.textContent = "Save";
+  lateHost.appendChild(lateBox);
+  lateHost.appendChild(lateSave);
+  latePanel.appendChild(lateHost);
+  editor.appendChild(latePanel);
+  lateBox.addEventListener("input", function () {
+    if (lateBox.value === "Late") dom.window.__lateTyped = true;
+  });
+  lateSave.addEventListener("click", function () {
+    if (dom.window.__lateTyped) {
+      dom.window.__lateSaved = true;
+      lateDel.hidden = false;
+    }
+  });
+  nameBox.hidden = true;
+  result = await ac.clearOptions("Late");
+  nameBox.hidden = false;
+  assert(result.ok && result.removed === 1,
+         "Save revealed the last hidden control: " + JSON.stringify(result));
+  assert(dom.window.__lateTyped === true && dom.window.__lateSaved === true,
+         "the name was typed and Save pressed: " + JSON.stringify(result.notes));
+  assert(dom.window.__lateGone === true, "the revealed control was pressed");
+  latePanel.remove();
+
+  //  A dialog that is not the scope's shell, found with no named
+  //  control anywhere: the last root the search is allowed to try.
+  const vividDlg = document.createElement("div");
+  vividDlg.id = "vividDlg";
+  vividDlg.setAttribute("role", "dialog");
+  const vividKeeperGone = document.createElement("button");
+  vividKeeperGone.setAttribute("aria-label", "Remove Loud option");
+  vividKeeperGone.textContent = "x";
+  vividKeeperGone.addEventListener("click", function () {
+    dom.window.__vividGone = true;
+    vividKeeperGone.remove();
+  });
+  vividDlg.appendChild(vividKeeperGone);
+  editor.appendChild(vividDlg);
+  result = await ac.clearOptions("Vivid");
+  assert(result.ok && result.removed === 1,
+         "a dialog's own controls are the last root: " + JSON.stringify(result));
+  assert(dom.window.__vividGone === true, "its control was pressed");
+  vividDlg.remove();
 
   //  A yes/no the page raises about losing a value's rows: answered
   //  only when it appeared from this click, and only with its own
