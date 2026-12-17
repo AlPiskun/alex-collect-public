@@ -1376,25 +1376,37 @@ SCRIPT = r"""
     }
     return best;
   }
+  function isCombinationsRow(row) {
+    //  A combinations row carries cells (or several controls - price,
+    //  quantity, sku, delete). The value chip in the panel is a row
+    //  only to itself: its lone delete button must never make it the
+    //  row the grid's fields are filled in (report-15's chips sit in
+    //  the same list as the words the grid rows carry).
+    if (all("td, [role='cell'], [role='gridcell']", row).length) return true;
+    return all("input, textarea, button, [role='button']", row).length >= 2;
+  }
   function rowFor(wanted) {
     wanted = squash(wanted);
     if (!wanted) return null;
     var exact = all("td, th, span, div, p, li, label, option").filter(function (el) {
       return textOf(el) === wanted && enabled(el);
     });
-    var i, scope;
+    var i, scope, loose = null;
     for (i = 0; i < exact.length; i++) {
       scope = rowScope(exact[i]);
-      if (scope && all("input, textarea, button, [role='button']", scope).length) {
-        return scope;
-      }
+      if (!scope) continue;
+      if (isCombinationsRow(scope)) return scope;
+      if (!loose) loose = scope;
     }
     var rows = all("tr, [role='row'], li").filter(function (el) {
       return textOf(el).indexOf(wanted) !== -1 && el.querySelector &&
         el.querySelector("input, textarea, button, [role='button']");
     });
+    for (i = 0; i < rows.length; i++) {
+      if (isCombinationsRow(rows[i])) return rows[i];
+    }
     if (rows.length) return rows[0];
-    return exact.length ? rowScope(exact[0]) : null;
+    return loose || (exact.length ? rowScope(exact[0]) : null);
   }
 
   function containerOf(el) {
@@ -1533,7 +1545,17 @@ SCRIPT = r"""
     var pool = all("li, span, div, option, td, th, [role='option'], [role='listitem'], button",
                    scopeEl());
     for (var i = 0; i < pool.length && i < 1500; i++) {
-      if (squash(pool[i].textContent).toLowerCase() === wanted) return true;
+      var text = squash(pool[i].textContent).toLowerCase()
+        .replace(/(\u2026|\.{3})+$/, "");
+      if (!text) continue;
+      if (text === wanted) return true;
+      //  Where the page shows a value it cuts a long name at about fifty
+      //  characters (report-15: every card choice that failed the exact
+      //  match was longer than every one that passed, and the cut names
+      //  were on the page all along). The chip that holds the start of
+      //  the wanted name is the wanted name.
+      if (text.length >= 24 && wanted.length > text.length &&
+          wanted.indexOf(text) === 0) return true;
     }
     return false;
   }
@@ -1681,7 +1703,12 @@ SCRIPT = r"""
       if (fieldMatches(textOf(hs[i]), "quantity")) quantity = true;
     }
     if (!(price && quantity)) return false;
-    return sample ? !!rowFor(sample) : true;
+    if (!sample) return true;
+    var row = rowFor(sample);
+    //  The row has to be a combinations row - never the value chip that
+    //  carries the same words (report-15: the grid still held the
+    //  template's rows while the new values had chips only).
+    return !!row && isCombinationsRow(row);
   }
   async function waitFor(make, ms) {
     var until = Date.now() + ms;
@@ -2419,6 +2446,37 @@ SCRIPT = r"""
     }
     return { ok: false, reason: "no continue or apply control in the editor" };
   }
+  async function updateVariations(sample) {
+    //  The grid keeps the combinations the template had until the page
+    //  is told to rebuild them from the values just entered (report-15:
+    //  forty stale rows under thirty-six new chips, and no row for any
+    //  of them). "Update variations" is that instruction; a yes/no it
+    //  raises about rebuilding is answered with its own affirmative
+    //  control, fresh from this click.
+    if (gridPresent(sample)) return { ok: true, strategy: "already open", action: "none" };
+    if (!ensureScope()) return { ok: false, reason: "the editor was not identified, so nothing was pressed" };
+    var before = openDialogs();
+    var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
+                   scopeEl());
+    var hits = pool.filter(function (el) {
+      if (!enabled(el)) return false;
+      var name = squash(nameOf(el));
+      return /^update variations$/i.test(name) && allowed(name);
+    });
+    if (!hits.length) return { ok: false, reason: "no 'Update variations' control in the editor" };
+    var result = safeClick(hits[0]);
+    if (!result.ok) return result;
+    var fresh = freshDialogs(before);
+    for (var f = 0; f < fresh.length; f++) {
+      var yes = affirmativeIn(fresh[f]);
+      if (yes) {
+        try { yes.click(); } catch (e) { /* the grid says */ }
+        break;
+      }
+    }
+    await sleep(400);
+    return { ok: true, clicked: result.clicked, action: "update" };
+  }
   function fieldInput(row, field) {
     var cell = cellFor(row, field);
     if (cell) {
@@ -2630,6 +2688,7 @@ SCRIPT = r"""
     prepareValue: prepareValue,
     checkValue: checkValue,
     toGrid: toGrid,
+    updateVariations: updateVariations,
     setCell: setCell,
     fileInput: fileInput,
     photoButton: photoButton,
@@ -2647,6 +2706,7 @@ SCRIPT = r"""
       setNativeValue: setNativeValue,
       fieldMatches: fieldMatches,
       rowFor: rowFor,
+      hasValue: hasValue,
       saveTiming: saveTiming,
       optionRemoveButtons: optionRemoveButtons
     }
@@ -2943,61 +3003,104 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                % (cleared, "s" if cleared != 1 else ""))
               if cleared else "the attribute had no values to delete", say)
 
+        def _enter(label):
+            #  One card choice, one full attempt: page script first, then
+            #  the browser's own keys when the editor did not take it.
+            answer = ac("addValue", label, timeout=60.0) or {}
+            if (not answer.get("ok")) and answer.get("retry"):
+                trace.write("typing it again with the browser's own keys: %s"
+                            % label)
+                answer = _trusted_retry(session, ac, label, answer)
+            return answer
+
+        present, refused, newly, skipped = [], [], 0, 0
         for number, row in enumerate(rows, 1):
             label = squash(row.get("label"))
             say("Card choice %d of %d: %s" % (number, len(rows), label))
             try:
-                answer = ac("addValue", label, timeout=60.0) or {}
-                if (not answer.get("ok")) and answer.get("retry"):
-                    #  The editor did not take it from page script. Type it
-                    #  again with the browser's own keys before calling it
-                    #  refused.
-                    trace.write("typing it again with the browser's own keys: %s"
-                                % label)
-                    answer = _trusted_retry(session, ac, label, answer)
+                answer = _enter(label)
             except Exception as exc:
                 answer = {"ok": False, "reason": squash(exc)}
             if answer.get("ok"):
+                present.append(label)
                 if answer.get("skipped"):
-                    report["counts"]["values_skipped"] += 1
+                    skipped += 1
                 else:
-                    report["counts"]["values"] += 1
+                    newly += 1
             else:
-                report["counts"]["values_failed"] += 1
-                _manual(report, "Card choice %s was not entered: %s"
-                        % (label, answer.get("reason") or "the editor refused it"))
-        values_ok = report["counts"]["values_failed"] == 0
+                refused.append((label, answer.get("reason") or "the editor refused it"))
+        if refused:
+            #  The editor answers slowly right after the values it had
+            #  were deleted (report-15: the first four never landed while
+            #  the panel was still re-rendering). Everything still missing
+            #  gets one more full attempt before the run calls it refused.
+            say("%d card choice%s not on the page yet - trying again"
+                % (len(refused), "s" if len(refused) != 1 else ""))
+            again = []
+            for label, reason in refused:
+                try:
+                    answer = _enter(label)
+                except Exception as exc:
+                    answer = {"ok": False, "reason": squash(exc)}
+                if answer.get("ok"):
+                    present.append(label)
+                    if answer.get("skipped"):
+                        skipped += 1
+                    else:
+                        newly += 1
+                else:
+                    again.append((label, answer.get("reason") or reason))
+            refused = again
+        for label, reason in refused:
+            _manual(report, "Card choice %s was not entered: %s" % (label, reason))
+        report["counts"]["values"] = newly
+        report["counts"]["values_skipped"] = skipped
+        report["counts"]["values_failed"] = len(refused)
+        values_ok = not refused
         _step(report, "values", values_ok,
               "%d entered, %d already there, %d failed"
-              % (report["counts"]["values"], report["counts"]["values_skipped"],
-                 report["counts"]["values_failed"]), say)
-        if not (report["counts"]["values"] or report["counts"]["values_skipped"]):
+              % (newly, skipped, len(refused)), say)
+        if not present:
             raise CDPError("no card choices were entered - check the variations "
                            "dialog on screen and run Fill again")
 
-        sample = squash(rows[0].get("label"))
-        answer = ac("toGrid", sample, timeout=30.0) or {}
-        if not answer.get("ok"):
+        #  A value that is actually on the page, not the first row of the
+        #  template: report-15 waited on a card choice that had failed to
+        #  enter and never saw the grid that was in front of it.
+        sample = present[0]
+        opened = ac("toGrid", sample, timeout=30.0) or {}
+        if not opened.get("ok"):
             raise CDPError("the variation combinations did not open (%s)"
-                           % (answer.get("reason") or "no control found"))
+                           % (opened.get("reason") or "no control found"))
         #  A dialog that was advanced with Apply or Done has already saved
         #  the variations: pressing Apply again at the end would be pressing
         #  a button that is no longer there.
-        committed = answer.get("action") in ("apply", "done")
+        committed = opened.get("action") in ("apply", "done")
         #  The combinations can take a moment to build after the click; wait
         #  for the grid itself rather than assuming the click was enough.
-        grid_ready = False
-        for _attempt in range(10):
-            try:
-                if ac("gridReady", sample, timeout=15.0):
-                    grid_ready = True
-                    break
-            except Exception:
-                pass
-            sleep(0.5)
+
+        def _grid_builds():
+            for _attempt in range(10):
+                try:
+                    if ac("gridReady", sample, timeout=15.0):
+                        return True
+                except Exception:
+                    pass
+                sleep(0.5)
+            return False
+
+        grid_ready = _grid_builds()
+        if not grid_ready:
+            #  The page keeps the combinations the template had until it
+            #  is told to rebuild them from the values just entered
+            #  (report-15: forty stale rows, no row for any new value).
+            answer = ac("updateVariations", sample, timeout=20.0) or {}
+            if answer.get("ok"):
+                trace.write("asked the page to rebuild the combinations")
+                grid_ready = _grid_builds()
         if not grid_ready:
             raise CDPError("the variation combinations did not appear on the page")
-        _step(report, "grid", True, answer.get("strategy") or answer.get("clicked", ""), say)
+        _step(report, "grid", True, opened.get("strategy") or opened.get("clicked", ""), say)
 
         for number, row in enumerate(rows, 1):
             label = squash(row.get("label"))
