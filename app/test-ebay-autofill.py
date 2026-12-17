@@ -567,9 +567,11 @@ class PlanTests(unittest.TestCase):
     def test_plan_lists_the_work_in_order(self):
         steps = af.plan(sample_rows(3))
         self.assertEqual([step["name"] for step in steps],
-                         ["open", "variations", "attribute", "values",
-                          "cleanup", "grid", "fields", "photos", "apply"])
-        self.assertIn("enter 3 card choices", steps[3]["detail"])
+                         ["open", "variations", "attribute", "cleanup",
+                          "values", "grid", "fields", "photos", "apply"])
+        self.assertIn("delete the values", steps[3]["detail"])
+        self.assertIn("Cards", steps[3]["detail"])
+        self.assertIn("enter 3 card choices", steps[4]["detail"])
         self.assertIn("9 fields", steps[6]["detail"])
         self.assertIn("6 files", steps[7]["detail"])
 
@@ -759,7 +761,7 @@ class FakeFillTests(unittest.TestCase):
         self.assertEqual(report["manual"], [])
         names = [step["name"] for step in report["steps"]]
         self.assertEqual(names, ["open", "wait", "variations", "attribute",
-                                 "values", "cleanup", "grid", "fields",
+                                 "cleanup", "values", "grid", "fields",
                                  "photos", "apply"])
         #  every row got its three fields and its two photos
         self.assertEqual(sum(1 for name, *_rest in session.calls if name == "setCell"), 9)
@@ -860,31 +862,57 @@ class FakeFillTests(unittest.TestCase):
         self.assertIn("in the editor yourself", report["error"])
         self.assertFalse(any(name == "addValue" for name, *_rest in session.calls))
 
-    def test_the_old_attribute_is_removed_once_the_new_cards_are_in(self):
+    def test_the_template_values_are_deleted_before_the_new_cards_go_in(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "ensureAttribute": {"ok": True, "strategy": "created the attribute"},
+                     "ensureAttribute": {"ok": True,
+                                         "strategy": "already an attribute"},
+                     "clearOptions": {"ok": True, "removed": 44},
                      "addValue": {"ok": True},
-                     "removeAttribute": {"ok": True},
                      "toGrid": {"ok": True}, "setCell": {"ok": True},
                      "commit": {"ok": True, "clicked": "Apply"}}
         report, session, _folder = self.run_fill(responses, photos=False)
         self.assertTrue(report["ok"], report)
-        cleanup = [(name, args) for name, args in session.calls
-                   if name == "removeAttribute"]
-        self.assertEqual(cleanup, [("removeAttribute", (af.OLD_ATTRIBUTE,))])
-        #  and after the values, before the grid
+        #  the attribute itself is never removed now - its values are
+        self.assertNotIn("removeAttribute",
+                         [name for name, *_rest in session.calls])
+        cleared = [(name, args) for name, args in session.calls
+                   if name == "clearOptions"]
+        self.assertEqual(cleared, [("clearOptions", (af.ATTRIBUTE,))])
+        #  and before the values, before the grid
         names = [name for name, *_rest in session.calls]
-        self.assertLess(names.index("removeAttribute"), names.index("toGrid"))
+        self.assertLess(names.index("clearOptions"), names.index("addValue"))
+        self.assertLess(names.index("clearOptions"), names.index("toGrid"))
         cleanup_step = [s for s in report["steps"] if s["name"] == "cleanup"]
-        self.assertTrue(cleanup_step and cleanup_step[0]["ok"])
+        self.assertTrue(cleanup_step and cleanup_step[0]["ok"], report["steps"])
+        self.assertIn("44", cleanup_step[0]["detail"])
 
-    def test_nothing_is_removed_when_no_card_choices_went_in(self):
+    def test_a_template_that_cannot_be_cleared_stops_before_anything_is_typed(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "ensureAttribute": {"ok": True,
+                                         "strategy": "already an attribute"},
+                     "clearOptions": {"ok": False,
+                                      "reason": "'Old One' is still listed "
+                                                "after its delete control was "
+                                                "pressed (the page said: "
+                                                "\"Lose its rows?\")"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("could not be deleted", report["error"])
+        self.assertIn("Lose its rows?", report["error"])
+        self.assertIn(af.ATTRIBUTE, report["error"])
+        names = [name for name, *_rest in session.calls]
+        self.assertNotIn("addValue", names)
+        self.assertNotIn("toGrid", names)
+
+    def test_the_attribute_is_kept_even_when_no_card_choices_went_in(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
                      "ensureAttribute": {"ok": True},
+                     "clearOptions": {"ok": True, "removed": 2},
                      "addValue": {"ok": False, "reason": "no value box"}}
         report, session, _folder = self.run_fill(responses, photos=False)
         self.assertFalse(report["ok"])
         names = [name for name, *_rest in session.calls]
+        self.assertIn("clearOptions", names)
         self.assertNotIn("removeAttribute", names)
         self.assertNotIn("toGrid", names)
 
@@ -1595,6 +1623,167 @@ function assert(condition, what) {
   result = await ac.ensureAttribute("Cards:");
   assert(result.ok && result.existing,
          "still there after the cleanup: " + JSON.stringify(result));
+
+  //  The template's own values, deleted before the new cards go in:
+  //  each carries the words "Remove <value> option" and lives in the
+  //  attribute's own panel - the scoped container is what makes this
+  //  safe, so another attribute's values are never in reach, and with
+  //  no container that names the attribute the answer is a refusal,
+  //  never a sweep of every remove on the page.
+  const editor = document.getElementById("editor");
+  function optionPanel(id, attribute, values) {
+    const panel = document.createElement("div");
+    panel.id = id;
+    const keeper = document.createElement("button");
+    keeper.setAttribute("aria-label", "Create your own - " + attribute);
+    keeper.textContent = "+ Create your own - " + attribute;
+    panel.appendChild(keeper);
+    for (const value of values) {
+      const row = document.createElement("div");
+      const chip = document.createElement("span");
+      chip.textContent = value;
+      const del = document.createElement("button");
+      del.className = "optDel";
+      del.setAttribute("aria-label", "Remove " + value + " option");
+      del.textContent = "x";
+      del.addEventListener("click", function () {
+        dom.window.__removedValues = (dom.window.__removedValues || []);
+        dom.window.__removedValues.push(value);
+        del.remove();
+      });
+      row.appendChild(chip);
+      row.appendChild(del);
+      panel.appendChild(row);
+    }
+    editor.appendChild(panel);
+    return panel;
+  }
+  const stylesPanel = optionPanel("stylesPanel", "Styles", ["Red", "Blue"]);
+  const customPanel = optionPanel("customPanel", "Customized", ["Yes"]);
+  result = await ac.clearOptions("Styles");
+  assert(result.ok && result.removed === 2,
+         "both values of Styles were deleted: " + JSON.stringify(result));
+  assert(result.values.join(",") === "Red,Blue",
+         "the deleted values are reported: " + JSON.stringify(result.values));
+  assert(dom.window.__removedValues.join(",") === "Red,Blue",
+         "the page's own controls were pressed, in order");
+  assert(!stylesPanel.querySelector('[aria-label="Remove Red option"]') &&
+         !stylesPanel.querySelector('[aria-label="Remove Blue option"]'),
+         "both delete controls are gone with their values");
+  assert(!!customPanel.querySelector('[aria-label="Remove Yes option"]'),
+         "the other attribute's values are not in reach");
+
+  //  The header's own "Remove <name> attribute" is the second way in,
+  //  for an attribute with no create-your-own row.
+  const legacyPanel = document.createElement("div");
+  legacyPanel.id = "legacyPanel";
+  const legacyHeader = document.createElement("button");
+  legacyHeader.setAttribute("aria-label", "Remove Legacy attribute");
+  legacyHeader.textContent = "Remove";
+  legacyPanel.appendChild(legacyHeader);
+  const legacyDel = document.createElement("button");
+  legacyDel.className = "optDel";
+  legacyDel.setAttribute("aria-label", "Remove Old Time option");
+  legacyDel.textContent = "x";
+  legacyDel.addEventListener("click", function () {
+    dom.window.__legacyGone = true;
+    legacyDel.remove();
+  });
+  legacyPanel.appendChild(legacyDel);
+  editor.appendChild(legacyPanel);
+  result = await ac.clearOptions("Legacy");
+  assert(result.ok && result.removed === 1,
+         "the header's panel is found too: " + JSON.stringify(result));
+  assert(dom.window.__legacyGone === true, "its control was pressed");
+
+  //  No container that names the attribute: a stray delete control
+  //  elsewhere on the page is reported, never pressed.
+  const strayPanel = document.createElement("div");
+  strayPanel.id = "strayPanel";
+  const strayDel = document.createElement("button");
+  strayDel.className = "optDel";
+  strayDel.setAttribute("aria-label", "Remove Stray option");
+  strayDel.textContent = "x";
+  strayPanel.appendChild(strayDel);
+  editor.appendChild(strayPanel);
+  result = await ac.clearOptions("Nothing");
+  assert(!result.ok, "without a container that names it, nothing is swept: " +
+         JSON.stringify(result));
+  assert(result.reason.indexOf("no delete controls") === 0,
+         "the refusal says what was missing: " + result.reason);
+  assert(result.reason.indexOf("visible 'Remove ... option' buttons") !== -1,
+         "and how many delete controls were seen: " + result.reason);
+  assert(!!document.querySelector('[aria-label="Remove Stray option"]'),
+         "the stray control was never pressed");
+
+  //  A yes/no the page raises about losing a value's rows: answered
+  //  only when it appeared from this click, and only with its own
+  //  affirmative control.
+  const stickyPanel = document.createElement("div");
+  stickyPanel.id = "stickyPanel";
+  const stickyKeeper = document.createElement("button");
+  stickyKeeper.setAttribute("aria-label", "Create your own - Sticky");
+  stickyKeeper.textContent = "+ Create your own - Sticky";
+  stickyPanel.appendChild(stickyKeeper);
+  const stickyDel = document.createElement("button");
+  stickyDel.className = "optDel";
+  stickyDel.setAttribute("aria-label", "Remove Held Back option");
+  stickyDel.textContent = "x";
+  const stickyDlg = document.createElement("div");
+  stickyDlg.setAttribute("role", "dialog");
+  stickyDlg.hidden = true;
+  const stickyNote = document.createElement("p");
+  stickyNote.textContent = "Lose its rows?";
+  const stickyYes = document.createElement("button");
+  stickyYes.type = "button";
+  stickyYes.textContent = "Yes";
+  stickyDlg.appendChild(stickyNote);
+  stickyDlg.appendChild(stickyYes);
+  stickyDel.addEventListener("click", function () {
+    stickyDlg.hidden = false;
+  });
+  stickyYes.addEventListener("click", function () {
+    dom.window.__stickyConfirmed = true;
+    stickyDlg.hidden = true;
+    stickyDel.remove();
+  });
+  stickyPanel.appendChild(stickyDel);
+  stickyPanel.appendChild(stickyDlg);
+  editor.appendChild(stickyPanel);
+  result = await ac.clearOptions("Sticky");
+  assert(result.ok && result.removed === 1,
+         "the page's yes/no was answered: " + JSON.stringify(result));
+  assert(dom.window.__stickyConfirmed === true, "its Yes control was pressed");
+  assert(result.notes && result.notes.length &&
+         result.notes.join(" ").indexOf("Yes") !== -1,
+         "the answer is kept for the log: " + JSON.stringify(result.notes));
+
+  //  A control that answers nothing: the wait ends in a failure line
+  //  that names the value, not a silent move on to the next one.
+  const frozenPanel = document.createElement("div");
+  frozenPanel.id = "frozenPanel";
+  const frozenKeeper = document.createElement("button");
+  frozenKeeper.setAttribute("aria-label", "Create your own - Frozen");
+  frozenKeeper.textContent = "+ Create your own - Frozen";
+  frozenPanel.appendChild(frozenKeeper);
+  const frozenDel = document.createElement("button");
+  frozenDel.className = "optDel";
+  frozenDel.setAttribute("aria-label", "Remove Stuck option");
+  frozenDel.textContent = "x";
+  frozenPanel.appendChild(frozenDel);
+  editor.appendChild(frozenPanel);
+  result = await ac.clearOptions("Frozen");
+  assert(!result.ok, "a delete that answers nothing stops: " +
+         JSON.stringify(result));
+  assert(result.reason.indexOf("Stuck") !== -1,
+         "the value is named: " + result.reason);
+  assert(result.reason.indexOf("still listed") !== -1,
+         "and so is what happened: " + result.reason);
+  for (const id of ["stylesPanel", "customPanel", "legacyPanel", "strayPanel",
+                    "stickyPanel", "frozenPanel"]) {
+    const gone = document.getElementById(id);
+    if (gone) gone.remove();
+  }
 
   //  Creating the attribute against the live page's shape: a Save buried
   //  under wrappers (run 12:34 found nothing at three containers, with
