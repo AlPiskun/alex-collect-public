@@ -486,6 +486,14 @@ class PageRuleTests(unittest.TestCase):
         #  publish past the allow list.
         self.assertFalse(af.click_allowed("Edit and relist"))
 
+    def test_removing_an_attribute_is_refused_for_every_caller_but_the_one(self):
+        #  The run's single directed destructive click goes through the
+        #  script's own exact-match path, never the click rule: nothing
+        #  else on any page gets to press Remove through allowed().
+        self.assertFalse(af.click_allowed("Remove Cards attribute"))
+        self.assertFalse(af.click_allowed("Remove Cards: attribute"))
+        self.assertFalse(af.click_allowed("Delete"))
+
     def test_the_lists_the_script_gets_are_the_python_ones(self):
         session = FakeSession({"ready": {"ready": True}})
         with tempfile.TemporaryDirectory() as folder:
@@ -505,10 +513,10 @@ class PlanTests(unittest.TestCase):
         steps = af.plan(sample_rows(3))
         self.assertEqual([step["name"] for step in steps],
                          ["open", "variations", "attribute", "values",
-                          "grid", "fields", "photos", "apply"])
+                          "cleanup", "grid", "fields", "photos", "apply"])
         self.assertIn("enter 3 card choices", steps[3]["detail"])
-        self.assertIn("9 fields", steps[5]["detail"])
-        self.assertIn("6 files", steps[6]["detail"])
+        self.assertIn("9 fields", steps[6]["detail"])
+        self.assertIn("6 files", steps[7]["detail"])
 
     def test_plan_leaves_photos_out_when_there_are_none(self):
         rows = sample_rows(2)
@@ -679,7 +687,7 @@ class FakeFillTests(unittest.TestCase):
     def test_a_whole_run_types_everything_and_reports_clean(self):
         responses = {"ready": {"ready": True},
                      "inVariations": True,
-                     "setAttributeName": {"ok": True, "strategy": "typed into the name field"},
+                     "ensureAttribute": {"ok": True, "strategy": "typed into the name field"},
                      "addValue": {"ok": True},
                      "toGrid": {"ok": True, "strategy": "already open"},
                      "setCell": {"ok": True, "strategy": "typed into the cell"},
@@ -696,7 +704,8 @@ class FakeFillTests(unittest.TestCase):
         self.assertEqual(report["manual"], [])
         names = [step["name"] for step in report["steps"]]
         self.assertEqual(names, ["open", "wait", "variations", "attribute",
-                                 "values", "grid", "fields", "photos", "apply"])
+                                 "values", "cleanup", "grid", "fields",
+                                 "photos", "apply"])
         #  every row got its three fields and its two photos
         self.assertEqual(sum(1 for name, *_rest in session.calls if name == "setCell"), 9)
         self.assertEqual(sum(1 for name, *_rest in session.calls if name == "set_files"), 3)
@@ -705,7 +714,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_every_run_leaves_a_trace_of_what_it_asked_the_page(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True},
+                     "ensureAttribute": {"ok": True},
                      "addValue": {"ok": True},
                      "toGrid": {"ok": True},
                      "setCell": {"ok": True},
@@ -729,7 +738,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_the_variations_step_says_how_the_editor_was_opened(self):
         responses = {"ready": {"ready": True}, "inVariations": [False, True],
-                     "setAttributeName": {"ok": True},
+                     "ensureAttribute": {"ok": True},
                      "addValue": {"ok": True},
                      "toGrid": {"ok": True},
                      "commit": {"ok": True, "clicked": "Apply"}}
@@ -743,7 +752,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_the_summary_of_a_failed_run_points_at_the_trace(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True},
+                     "ensureAttribute": {"ok": True},
                      "addValue": {"ok": True},
                      "toGrid": {"ok": True},
                      "setCell": {"ok": False, "reason": "no price cell on the row"},
@@ -764,7 +773,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_a_field_the_page_refuses_is_left_for_the_seller(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True},
+                     "ensureAttribute": {"ok": True},
                      "addValue": {"ok": True},
                      "toGrid": {"ok": True},
                      "setCell": {"ok": False, "reason": "no price cell on the row"},
@@ -778,7 +787,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_a_card_choice_the_editor_refuses_stops_before_the_grid(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True},
+                     "ensureAttribute": {"ok": True},
                      "addValue": {"ok": False, "reason": "no value box in the variations editor"}}
         report, session, _folder = self.run_fill(responses, photos=False)
         self.assertFalse(report["ok"])
@@ -788,17 +797,45 @@ class FakeFillTests(unittest.TestCase):
 
     def test_the_editor_being_unnameable_says_what_to_do_by_hand(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": False,
+                     "ensureAttribute": {"ok": False,
                                           "reason": "no variation name field found"}}
         report, session, _folder = self.run_fill(responses, photos=False)
         self.assertFalse(report["ok"])
-        self.assertIn("Card choice", report["error"])
-        self.assertIn("in the dialog yourself", report["error"])
+        self.assertIn(af.ATTRIBUTE, report["error"])
+        self.assertIn("in the editor yourself", report["error"])
         self.assertFalse(any(name == "addValue" for name, *_rest in session.calls))
+
+    def test_the_old_attribute_is_removed_once_the_new_cards_are_in(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "ensureAttribute": {"ok": True, "strategy": "created the attribute"},
+                     "addValue": {"ok": True},
+                     "removeAttribute": {"ok": True},
+                     "toGrid": {"ok": True}, "setCell": {"ok": True},
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertTrue(report["ok"], report)
+        cleanup = [(name, args) for name, args in session.calls
+                   if name == "removeAttribute"]
+        self.assertEqual(cleanup, [("removeAttribute", (af.OLD_ATTRIBUTE,))])
+        #  and after the values, before the grid
+        names = [name for name, *_rest in session.calls]
+        self.assertLess(names.index("removeAttribute"), names.index("toGrid"))
+        cleanup_step = [s for s in report["steps"] if s["name"] == "cleanup"]
+        self.assertTrue(cleanup_step and cleanup_step[0]["ok"])
+
+    def test_nothing_is_removed_when_no_card_choices_went_in(self):
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "ensureAttribute": {"ok": True},
+                     "addValue": {"ok": False, "reason": "no value box"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        names = [name for name, *_rest in session.calls]
+        self.assertNotIn("removeAttribute", names)
+        self.assertNotIn("toGrid", names)
 
     def test_a_value_the_editor_refuses_is_typed_again_with_real_keys(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True},
+                     "ensureAttribute": {"ok": True},
                      "addValue": {"ok": False, "retry": True,
                                   "reason": "the editor did not accept the card choice"},
                      "prepareValue": {"ok": True},
@@ -815,7 +852,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_a_value_that_went_in_first_time_is_never_typed_twice(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True},
+                     "ensureAttribute": {"ok": True},
                      "addValue": {"ok": True},
                      "toGrid": {"ok": True}, "setCell": {"ok": True},
                      "commit": {"ok": True, "clicked": "Apply"}}
@@ -838,7 +875,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_a_grid_that_never_appears_is_reported_as_such(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True},
+                     "ensureAttribute": {"ok": True},
                      "addValue": {"ok": True},
                      "toGrid": {"ok": True, "strategy": "clicked Continue"},
                      "gridReady": False}
@@ -854,7 +891,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_applying_is_left_for_the_seller_when_the_dialog_has_no_apply(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True},
+                     "ensureAttribute": {"ok": True},
                      "addValue": {"ok": True}, "toGrid": {"ok": True},
                      "setCell": {"ok": True},
                      "commit": {"ok": False, "reason": "no Apply control in the editor"}}
@@ -864,7 +901,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_photos_go_through_a_file_input_when_the_page_has_one(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True}, "addValue": {"ok": True},
+                     "ensureAttribute": {"ok": True}, "addValue": {"ok": True},
                      "toGrid": {"ok": True}, "setCell": {"ok": True},
                      "fileInput": '[data-ac-mark="ac1"]',
                      "commit": {"ok": True}}
@@ -884,7 +921,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_photos_go_through_a_file_chooser_when_there_is_no_input(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True}, "addValue": {"ok": True},
+                     "ensureAttribute": {"ok": True}, "addValue": {"ok": True},
                      "toGrid": {"ok": True}, "setCell": {"ok": True},
                      "fileInput": "", "photoButton": '[data-ac-mark="ac2"]',
                      "commit": {"ok": True}}
@@ -901,7 +938,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_a_photo_with_no_control_to_attach_it_is_left_with_its_url(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True}, "addValue": {"ok": True},
+                     "ensureAttribute": {"ok": True}, "addValue": {"ok": True},
                      "toGrid": {"ok": True}, "setCell": {"ok": True},
                      "fileInput": "", "photoButton": "",
                      "commit": {"ok": True}}
@@ -916,7 +953,7 @@ class FakeFillTests(unittest.TestCase):
 
     def test_a_photo_that_cannot_be_downloaded_is_reported(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
-                     "setAttributeName": {"ok": True}, "addValue": {"ok": True},
+                     "ensureAttribute": {"ok": True}, "addValue": {"ok": True},
                      "toGrid": {"ok": True}, "setCell": {"ok": True},
                      "commit": {"ok": True}}
 
@@ -1214,12 +1251,18 @@ FIXTURE = """<!doctype html>
   <h2>Edit variations</h2>
   <label for="attrName">Variation name</label>
   <input id="attrName" placeholder="Name your variation">
+  <button id="removeCards" aria-label="Remove Cards attribute">Remove</button>
+  <div id="attrChips"></div>
+  <input id="msku-custom-parent-attribute-input"
+         placeholder="Enter a unique attribute that helps describe how your items vary">
+  <button id="parentSave">Save</button>
   <input id="valueBox" placeholder="Add a value">
   <button id="addBtn">Add</button>
   <button id="createOwn" aria-label="Create your own - Cards">+ Create your own - Cards</button>
   <input id="ownValue" hidden>
   <label for="msku-custom-option-input">+ Create your own - Cards</label>
   <input id="msku-custom-option-input">
+  <button id="valueAdd">Add</button>
   <ul id="chips"></ul>
   <button id="continueBtn">Continue</button>
   <div id="grid" hidden>
@@ -1275,11 +1318,33 @@ FIXTURE = """<!doctype html>
     if (event.key === "Enter") { event.preventDefault(); addFrom(event.target); }
   });
   //  This editor's real box: an id like the live page's msku-custom-option-input,
-  //  a label, and no placeholder of its own.
-  document.getElementById("msku-custom-option-input").addEventListener("keydown",
-    function (event) {
-      if (event.key === "Enter") { event.preventDefault(); addFrom(event.target); }
+  //  a label, no placeholder of its own - and Enter does NOT commit here,
+  //  the same as the live editor: the Add beside the box does.
+  document.getElementById("valueAdd").addEventListener("click", function () {
+    addFrom(document.getElementById("msku-custom-option-input"));
+  });
+  //  The attribute row: the template's own attribute, and the form that
+  //  creates a new one.
+  document.getElementById("removeCards").addEventListener("click", function () {
+    this.remove();
+    window.__cardsRemoved = true;
+  });
+  function createAttribute() {
+    var box = document.getElementById("msku-custom-parent-attribute-input");
+    var name = box.value.trim();
+    if (!name) return;
+    var chip = document.createElement("button");
+    chip.setAttribute("aria-label", "Remove " + name + " attribute");
+    chip.textContent = "Remove";
+    document.getElementById("attrChips").appendChild(chip);
+    box.value = "";
+    window.__createdAttribute = name;
+  }
+  document.getElementById("msku-custom-parent-attribute-input").addEventListener(
+    "keydown", function (event) {
+      if (event.key === "Enter") { event.preventDefault(); createAttribute(); }
     });
+  document.getElementById("parentSave").addEventListener("click", createAttribute);
   document.getElementById("continueBtn").addEventListener("click", function () {
     document.getElementById("grid").hidden = false;
     var body = document.getElementById("gridBody");
@@ -1411,6 +1476,32 @@ function assert(condition, what) {
   assert(!result.existing, "the name field is used when there is one");
   assert(document.getElementById("attrName").value === "Card choice",
          "the name field holds Card choice");
+
+  //  The card choices get their own attribute: created here, used if the
+  //  listing already has it, and the template's old one removed on order -
+  //  the one directed destructive click, on a control whose words are
+  //  exactly "Remove Cards attribute".
+  result = await ac.ensureAttribute("Cards:");
+  assert(result.ok && !result.existing,
+         "the new attribute was created: " + JSON.stringify(result));
+  assert(dom.window.__createdAttribute === "Cards:",
+         "the editor was told the name Cards:");
+  result = await ac.ensureAttribute("Cards:");
+  assert(result.ok && result.existing,
+         "the second time it is simply there: " + JSON.stringify(result));
+  assert(result.others.indexOf("Cards") !== -1,
+         "the old attribute is reported as present: " + JSON.stringify(result.others));
+  result = await ac.removeAttribute("Cards");
+  assert(result.ok && !result.skipped,
+         "the old attribute was removed: " + JSON.stringify(result));
+  assert(dom.window.__cardsRemoved, "the remove control was pressed");
+  assert(!document.getElementById("removeCards"), "the control is gone with it");
+  result = await ac.removeAttribute("Cards");
+  assert(result.ok && result.skipped,
+         "removing what is not there says so: " + JSON.stringify(result));
+  result = await ac.ensureAttribute("Cards:");
+  assert(result.ok && result.existing,
+         "still there after the cleanup: " + JSON.stringify(result));
 
   result = await ac.addValue("Card One");
   assert(result.ok && !result.skipped, "first card choice typed: " + JSON.stringify(result));
