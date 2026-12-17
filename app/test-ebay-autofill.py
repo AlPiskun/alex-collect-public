@@ -1567,6 +1567,69 @@ function assert(condition, what) {
   assert(result.ok && result.existing,
          "still there after the cleanup: " + JSON.stringify(result));
 
+  //  A create that only lands after the Save has been round-tripped:
+  //  the check waits for the chip instead of giving up on one beat.
+  //  The live run at 11:13 died in exactly that gap.
+  const timing = ac._helpers.saveTiming;
+  const originalInput = document.getElementById("msku-custom-parent-attribute-input");
+  originalInput.remove();
+  function scenarioRow(opts) {
+    const row = document.createElement("div");
+    row.id = opts.id + "-row";
+    const box = document.createElement("input");
+    box.id = opts.id + "-box";
+    box.placeholder = "Enter a unique attribute that helps describe";
+    const save = document.createElement("button");
+    save.type = "button";
+    save.textContent = "Save";
+    if (opts.disabled) save.disabled = true;
+    save.addEventListener("click", function () {
+      if (opts.dead) return;
+      setTimeout(function () {
+        const chip = document.createElement("button");
+        chip.setAttribute("aria-label", "Remove " + opts.name + " attribute");
+        chip.textContent = "Remove";
+        document.getElementById("attrChips").appendChild(chip);
+        box.value = "";
+      }, opts.delay || 0);
+    });
+    row.appendChild(box);
+    row.appendChild(save);
+    document.getElementById("editor").appendChild(row);
+    return row;
+  }
+
+  const lateRow = scenarioRow({ id: "late", name: "Late:", delay: 1200 });
+  result = await ac.ensureAttribute("Late:");
+  assert(result.ok && !result.existing,
+         "a save that lands slowly is still waited for: " + JSON.stringify(result));
+  const lateChip = document.querySelector('[aria-label="Remove Late: attribute"]');
+  assert(lateChip, "the chip arrived once the save did");
+  lateChip.remove();
+  lateRow.remove();
+
+  timing.pollMs = 20;
+  timing.tries = 3;
+  timing.attempts = 1;
+  const deadRow = scenarioRow({ id: "dead", name: "Never:", dead: true });
+  result = await ac.ensureAttribute("Never:");
+  assert(!result.ok, "a save that does nothing fails: " + JSON.stringify(result));
+  assert(/save: clicked 'Save' ok/.test(result.reason),
+         "the failure line says the Save was pressed: " + result.reason);
+  deadRow.remove();
+
+  const offRow = scenarioRow({ id: "off", name: "Off:", disabled: true });
+  result = await ac.ensureAttribute("Off:");
+  assert(!result.ok && /not available/.test(result.reason),
+         "the failure line names a Save that could not be pressed: " + result.reason);
+  offRow.remove();
+
+  timing.pollMs = 400;
+  timing.tries = 10;
+  timing.attempts = 2;
+  document.getElementById("editor").insertBefore(
+    originalInput, document.getElementById("parentSave"));
+
   result = await ac.addValue("Card One");
   assert(result.ok && !result.skipped, "first card choice typed: " + JSON.stringify(result));
   result = await ac.addValue("Card Two");
