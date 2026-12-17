@@ -465,24 +465,35 @@ def find_follow_target(port, current=None, seen=()):
     return None
 
 
+def _walk_frames(node, out=None):
+    """Every ``(frame id, url)`` in a ``Page.getFrameTree`` subtree, in order."""
+    if out is None:
+        out = []
+    frame = (node or {}).get("frame") or {}
+    if frame.get("id"):
+        out.append((str(frame["id"]), str(frame.get("url") or "")))
+    for child in (node or {}).get("childFrames") or []:
+        _walk_frames(child, out)
+    return out
+
+
+def _frame_urls(frame_tree):
+    """The urls in a frame tree, for the line that says what was there."""
+    return [url for _fid, url in _walk_frames((frame_tree or {}).get("frameTree") or {})
+            if url]
+
+
 def editor_frame(frame_tree):
     """The frame the variations editor is served in, from a ``Page.getFrameTree``.
 
     The editor is not in the top document, and not always same-origin -
     eBay serves it from ``bulkedit.ebay.ca`` inside the dialog - so the
     frame is chosen by what it is bound to: the same draft as the page we
-    are on, or an editor-shaped URL. Blank frames are never it.
+    are on, or an editor-shaped URL. Blank frames are never it, and the
+    sign-in shims and photo uploaders are not it either - when nothing
+    matches by name, the one frame left standing is the editor.
     """
-    frames = []
-
-    def walk(node):
-        frame = (node or {}).get("frame") or {}
-        if frame.get("id"):
-            frames.append((str(frame["id"]), str(frame.get("url") or "")))
-        for child in (node or {}).get("childFrames") or []:
-            walk(child)
-
-    walk((frame_tree or {}).get("frameTree") or {})
+    frames = _walk_frames((frame_tree or {}).get("frameTree") or {})
     if len(frames) < 2:
         return None
     root_url = frames[0][1]
@@ -496,6 +507,11 @@ def editor_frame(frame_tree):
     for fid, url in others:              # editor-shaped, whatever the draft
         if any(word in url for word in ("bulkedit", "msku", "variation")):
             return {"frameId": fid, "url": url}
+    usable = [(fid, url) for fid, url in others
+              if not any(shim in url for shim in
+                         ("devicebind", "signin", "picupload"))]
+    if len(usable) == 1:
+        return {"frameId": usable[0][0], "url": usable[0][1]}
     return None
 
 
@@ -781,6 +797,9 @@ class Session:
         #: The execution context of the editor's frame, once entered; every
         #: later call is answered there instead of in the top document.
         self.editor_context = None
+        #: Why the last attempt to enter that frame did not stick - the
+        #: line the log needs when a run stops at "not found".
+        self.enter_problem = ""
 
     def js(self, expression, timeout=40.0):
         if self.editor_context is not None:
@@ -829,7 +848,12 @@ class Session:
         fields - ``contentDocument`` is null across origins. CDP has no
         such limit: the frame gets its own execution context, the script
         is installed in it, and from then on every call is answered there.
+
+        Every refusal records itself in ``enter_problem``: a frame entry
+        that fails silently is a run that can only say "not found", with
+        nothing in the log to fix it from.
         """
+        self.enter_problem = ""
         if self.editor_context is not None:
             try:
                 self.conn.evaluate("true", timeout=5.0,
@@ -837,16 +861,28 @@ class Session:
                 return True
             except CDPError:
                 self.editor_context = None   # the frame navigated; start over
-        tree = self.conn.call("Page.getFrameTree", timeout=10.0)
+        try:
+            tree = self.conn.call("Page.getFrameTree", timeout=10.0)
+        except Exception as exc:
+            self.enter_problem = "frame tree unavailable: %s" % squash(exc)
+            return False
         picked = editor_frame(tree)
         if not picked:
+            urls = _frame_urls(tree)
+            self.enter_problem = "no editor frame in the tree (%s)" % (
+                ", ".join(urls) if urls else "the page has no frames")
             return False
-        world = self.conn.call("Page.createIsolatedWorld",
-                               {"frameId": picked["frameId"],
-                                "worldName": "alexcollect"},
-                               timeout=10.0)
-        context = (world or {}).get("executionContextId")
+        try:
+            world = self.conn.call("Page.createIsolatedWorld",
+                                   {"frameId": picked["frameId"],
+                                    "worldName": "alexcollect"},
+                                   timeout=10.0)
+            context = (world or {}).get("executionContextId")
+        except Exception as exc:
+            self.enter_problem = "the frame refused a world of its own: %s" % squash(exc)
+            return False
         if context is None:
+            self.enter_problem = "the frame refused a world of its own"
             return False
         self.editor_context = int(context)
         try:
@@ -854,16 +890,21 @@ class Session:
             self.ac("init", {"allow": list(ALLOW_CLICK),
                              "forbid": list(FORBIDDEN_CLICK),
                              "inFrame": True})
-            #  Only stay if the editor is actually in there: a frame whose
-            #  form has not rendered yet must not take over the calls -
-            #  the top document still has the button that opens it.
-            if not self.ac("inVariations", timeout=10.0):
-                self.editor_context = None
-                return False
-        except CDPError:
-            self.editor_context = None
-            return False
-        return True
+            #  The editor's fields arrive a beat after the frame does:
+            #  give them a couple of seconds before calling it not ready.
+            #  Only then step out - a frame without fields must not take
+            #  over the calls, or the top document never gets to click
+            #  the button that opens it.
+            for _attempt in range(6):
+                if self.ac("inVariations", timeout=10.0):
+                    return True
+                time.sleep(0.4)
+            self.enter_problem = ("the frame is there (%s) but its editor "
+                                  "showed no fields" % picked.get("url", ""))
+        except CDPError as exc:
+            self.enter_problem = "the frame refused the script: %s" % squash(exc)
+        self.editor_context = None
+        return False
 
     def insert_text(self, text):
         """Hand the browser text to type wherever the page has focus.
@@ -2387,12 +2428,15 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             #  shell is ours, the fields are not). CDP can; go there.
             try:
                 in_frame = session.enter_editor()
-            except Exception:
+            except Exception as exc:
                 in_frame = False
+                trace.write("frame entry raised: %s" % squash(exc))
             if in_frame:
                 trace.write("the editor is served in the page's embedded frame")
                 say("Typing into the editor's own frame…")
                 continue
+            problem = getattr(session, "enter_problem", "") or ""
+            trace.write("frame entry: %s" % (problem or "no editor frame"))
             if clicked.get("ok") and clicks >= 5:
                 break
             sleep(OPEN_INTERVAL)
