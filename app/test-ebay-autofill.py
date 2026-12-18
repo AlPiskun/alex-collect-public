@@ -1045,6 +1045,33 @@ class FakeFillTests(unittest.TestCase):
         text = (folder / af.LOG_FILE).read_text(encoding="utf-8")
         self.assertIn("Waiting for the combinations table", text)
 
+    def test_the_values_are_applied_when_continue_builds_no_rows(self):
+        #  report-20: Continue and Update variations both came back to an
+        #  "Add variation attribute" prompt with zero rows - the values
+        #  were chips the listing had never been told about. Apply is the
+        #  commit; the run presses it when the first wait is empty, and
+        #  never twice when the open already applied.
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "ensureAttribute": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True, "strategy": "clicked Continue",
+                                "action": "continue"},
+                     "gridReady": False,
+                     "applyVariations": {"ok": True, "clicked": "Apply"},
+                     "updateVariations": {"ok": True, "clicked": "Update variations"},
+                     "gridDiagnosis": {"ok": True, "text": "", "rows": 0,
+                                       "dialogs": []}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any(name == "applyVariations"
+                            for name, *_rest in session.calls))
+        responses["toGrid"] = {"ok": True, "strategy": "clicked Apply",
+                               "action": "apply"}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(any(name == "applyVariations"
+                             for name, *_rest in session.calls),
+                         "the open already applied the variations")
+
     def test_a_value_box_that_takes_nothing_gets_the_sections_edit(self):
         #  report-18: forty card choices typed into a box that held none
         #  of them - the section was in view mode, and the seller's own
@@ -2525,6 +2552,15 @@ function assert(condition, what) {
   assert(attrCancelled === 1, "the stale add-attribute panel was cancelled: " + attrCancelled);
   assert(result.dismissed === 1, "the run says it dismissed a panel: " + JSON.stringify(result.dismissed));
   staleAttr.remove();
+
+  //  Apply commits the values to the listing (report-20: Continue and
+  //  Update variations both came back to an "Add variation attribute"
+  //  prompt with zero rows - the chips were all the page had). The
+  //  runner presses it when the first wait comes up empty.
+  result = await ac.applyVariations();
+  assert(result.ok && dom.window.__applied,
+         "Apply presses and commits: " + JSON.stringify(result));
+  dom.window.__applied = false;
 
   result = ac._helpers.safeClick(document.getElementById("listItem"));
   assert(result.ok === false, "the List item button is refused by the script");

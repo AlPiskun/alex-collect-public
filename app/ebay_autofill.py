@@ -2781,6 +2781,27 @@ SCRIPT = r"""
              answered: said || "", dismissed: dismissed.closed,
              dialogs: dialogTexts() };
   }
+  async function applyVariations() {
+    //  Apply is the button that *commits* the variations - the runner
+    //  already treats it that way at the end of a run - and on the page
+    //  the seller runs, Continue and Update variations both come back
+    //  with an "Add variation attribute" prompt and zero rows
+    //  (report-20): the forty values sit in chips the listing's model
+    //  has not been told about. Press Apply once so it is told.
+    if (!ensureScope()) return { ok: false, reason: "the editor was not identified" };
+    var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
+                   scopeEl());
+    var hits = pool.filter(function (el) {
+      if (!enabled(el)) return false;
+      var name = squash(nameOf(el));
+      return /^apply$/i.test(name) && allowed(name);
+    });
+    if (!hits.length) return { ok: false, reason: "no Apply control in the editor" };
+    var result = safeClick(hits[0]);
+    if (!result.ok) return result;
+    await sleep(400);
+    return { ok: true, clicked: result.clicked, dialogs: dialogTexts() };
+  }
   function fieldInput(row, field) {
     var cell = cellFor(row, field);
     if (cell) {
@@ -2997,6 +3018,7 @@ SCRIPT = r"""
     gridDiagnosis: function (sample) { return gridDiagnosis(sample); },
     progressBadge: function (text) { return progressBadge(text || ""); },
     pressAttributeEdit: function () { return pressAttributeEdit(); },
+    applyVariations: function () { return applyVariations(); },
     setCell: setCell,
     fileInput: fileInput,
     photoButton: photoButton,
@@ -3493,6 +3515,17 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             return False
 
         grid_ready = _grid_builds()
+        applied = {}
+        if not grid_ready and not committed:
+            #  Continue and Update variations both come back with an
+            #  "Add variation attribute" prompt and zero rows (report-20):
+            #  Apply is the button that commits the values to the
+            #  listing, and nothing rebuilds until the listing has them.
+            applied = ac("applyVariations", timeout=15.0) or {}
+            if applied.get("ok"):
+                trace.write("applied the variations so the page has them")
+                committed = True
+                grid_ready = _grid_builds()
         rebuild = {}
         if not grid_ready:
             #  The page keeps the combinations the template had until it
