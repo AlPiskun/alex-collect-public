@@ -2457,6 +2457,33 @@ SCRIPT = r"""
         }
       }
       await sleep(400);
+      //  …and it has to be *down* (report-19: the "Add variation
+      //  attribute" panel was still on the page when the combinations
+      //  gave up - every later step ran underneath it). While it stays,
+      //  press Cancel again, and say so if it never goes.
+      var panelWords = /add variation attribute|add your own attribute/i;
+      for (var shut = 0; shut < 3; shut++) {
+        var lingering = freshDialogs(doorBaseline).filter(function (dlg) {
+          return panelWords.test(textOf(dlg));
+        });
+        if (!lingering.length) break;
+        for (var g = 0; g < lingering.length; g++) {
+          var again = all("button, [role='button']", lingering[g]);
+          for (var n = 0; n < again.length; n++) {
+            if (!enabled(again[n])) continue;
+            if (/^cancel$/i.test(squash(nameOf(again[n])))) {
+              try { again[n].click(); } catch (e) { /* checked next round */ }
+              break;
+            }
+          }
+        }
+        await sleep(400);
+      }
+      if (freshDialogs(doorBaseline).some(function (dlg) {
+            return panelWords.test(textOf(dlg));
+          })) {
+        notes.push("the add-attribute panel stayed open after Cancel");
+      }
     }
     return { ok: true, removed: removed.length, values: removed.slice(0, 8),
              notes: notes };
@@ -2572,7 +2599,7 @@ SCRIPT = r"""
     //  available" after saving - the refusal itself has to carry
     //  those words): the table's own words, its row count, and the
     //  rows dialog if it is still open on the page.
-    var out = { ok: true, text: "", rows: 0, dialog: "" };
+    var out = { ok: true, text: "", rows: 0, dialogs: [] };
     try {
       var hs = headers();
       var table = hs.length && hs[0].closest ? hs[0].closest("table") : null;
@@ -2585,8 +2612,7 @@ SCRIPT = r"""
           .match(/no variations[^.;]{0,90}/i);
         if (found) out.text = squash(found[0]);
       }
-      var dlgs = openDialogs();
-      if (dlgs.length) out.dialog = squash(dlgs[0].textContent).slice(0, 140);
+      out.dialogs = dialogTexts();
     } catch (error) {
       out.ok = false;
       out.reason = String(error && error.message || error);
@@ -2647,9 +2673,48 @@ SCRIPT = r"""
     }
     return "";
   }
+  function dialogTexts() {
+    //  What is actually open, for the trace and the refusal: the
+    //  snapshot pool has no visibility filter, so only this - dialogs
+    //  that are showing right now - can say what stood in the way.
+    var dlgs = openDialogs(), out = [];
+    for (var i = 0; i < dlgs.length && i < 4; i++) {
+      out.push(squash(textOf(dlgs[i])).slice(0, 120));
+    }
+    return out;
+  }
+  async function dismissStaleDialogs() {
+    //  The add-attribute panel this run opens to reach the values can
+    //  outlive its Cancel (report-19: it was still on the page when the
+    //  combinations gave up, and nothing rebuilds underneath an editing
+    //  panel). Close any that is showing - raw on its own Cancel, the
+    //  exact match inside the panel being the authorization - and leave
+    //  the rows question alone: that dialog is the one still to answer.
+    if (!ensureScope()) return { ok: false, reason: "the editor was not identified" };
+    var panelWords = /add variation attribute|add your own attribute/i;
+    var rowsWords = /add rows automatically|update automatically/i;
+    var closed = 0, panels = [];
+    var dlgs = openDialogs();
+    for (var d = 0; d < dlgs.length; d++) {
+      var text = textOf(dlgs[d]);
+      if (!panelWords.test(text) || rowsWords.test(text)) continue;
+      panels.push(squash(text).slice(0, 120));
+      var cancels = all("button, [role='button']", dlgs[d]);
+      for (var c = 0; c < cancels.length; c++) {
+        if (!enabled(cancels[c])) continue;
+        if (/^cancel$/i.test(squash(nameOf(cancels[c])))) {
+          try { cancels[c].click(); closed += 1; } catch (e) { /* reported below */ }
+          break;
+        }
+      }
+    }
+    if (closed) await sleep(400);
+    return { ok: true, closed: closed, panels: panels };
+  }
   async function toGrid(sample) {
     if (gridPresent(sample)) return { ok: true, strategy: "already open", action: "none" };
     if (!ensureScope()) return { ok: false, reason: "the editor was not identified, so nothing was pressed" };
+    var dismissed = await dismissStaleDialogs();
     var before = openDialogs();
     var answered = "";
     var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
@@ -2683,7 +2748,8 @@ SCRIPT = r"""
         answered = await answerRowsDialog(before);
       }
       return { ok: true, clicked: result.clicked, action: want.action,
-               answered: answered };
+               answered: answered, dismissed: dismissed.closed,
+               dialogs: dialogTexts() };
     }
     return { ok: false, reason: "no continue or apply control in the editor" };
   }
@@ -2696,6 +2762,7 @@ SCRIPT = r"""
     //  control, fresh from this click.
     if (gridPresent(sample)) return { ok: true, strategy: "already open", action: "none" };
     if (!ensureScope()) return { ok: false, reason: "the editor was not identified, so nothing was pressed" };
+    var dismissed = await dismissStaleDialogs();
     var before = openDialogs();
     var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
                    scopeEl());
@@ -2711,7 +2778,8 @@ SCRIPT = r"""
     if (!said) said = await answerRowsDialog(null);
     await sleep(400);
     return { ok: true, clicked: result.clicked, action: "update",
-             answered: said || "" };
+             answered: said || "", dismissed: dismissed.closed,
+             dialogs: dialogTexts() };
   }
   function fieldInput(row, field) {
     var cell = cellFor(row, field);
@@ -3060,11 +3128,14 @@ def _grid_note(seen, opened, rebuild):
     rows = seen.get("rows")
     if isinstance(rows, int):
         parts.append("%d row%s" % (rows, "" if rows == 1 else "s"))
-    dialog = squash(seen.get("dialog"))[:120]
-    if dialog:
-        parts.append("rows dialog still open: %s" % dialog)
+    dialogs = seen.get("dialogs")
+    if not isinstance(dialogs, list):
+        dialogs = [seen.get("dialog")] if seen.get("dialog") else []
+    dialogs = [squash(item)[:120] for item in dialogs if squash(item)]
+    if dialogs:
+        parts.append("open dialogs: " + " | ".join(dialogs)[:300])
     elif seen.get("ok") is not False:
-        parts.append("no rows dialog open")
+        parts.append("no dialog open")
     for label, answer in (("after Continue", opened), ("after Update", rebuild)):
         if isinstance(answer, dict) and "answered" in answer:
             said = squash(answer.get("answered"))
@@ -3207,7 +3278,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     break
             except Exception:
                 pass
-            if attempt % 4 == 0:
+            if attempt % 2 == 0:
                 say("Looking for Edit variations on the page…")
             clicked = {}
             try:
