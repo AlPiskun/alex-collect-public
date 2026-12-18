@@ -2149,6 +2149,56 @@ function assert(condition, what) {
   document.getElementById("editor").insertBefore(
     originalInput, document.getElementById("parentSave"));
 
+  //  The attributes sit behind the section's own Edit button (the
+  //  seller: "I have to click the edit button to start to create the
+  //  new attributes") - with nothing else on the page to create an
+  //  attribute in, the run presses it itself: first by the id the page
+  //  gives the button, then by the heading it sits beside.
+  const parentBox = document.getElementById("msku-custom-parent-attribute-input");
+  parentBox.hidden = true;
+  let editPressed = 0;
+  const editById = document.createElement("button");
+  editById.id = "msku-edit-variation-button";
+  editById.type = "button";
+  editById.textContent = "Edit";
+  editById.addEventListener("click", function () {
+    editPressed += 1;
+    parentBox.hidden = false;
+  });
+  document.getElementById("editor").appendChild(editById);
+  result = await ac.ensureAttribute("EditMade:");
+  assert(result.ok && result.strategy === "created the attribute",
+         "the Edit button opened the attributes: " + JSON.stringify(result));
+  assert(editPressed === 1, "Edit was pressed exactly once: " + editPressed);
+  const editChip = document.querySelector('[aria-label="Remove EditMade: attribute"]');
+  assert(editChip, "the attribute was created through Edit");
+  if (editChip) editChip.remove();
+  editById.remove();
+
+  parentBox.hidden = true;
+  const editHead = document.createElement("strong");
+  editHead.textContent = "Attributes and options you've selected";
+  const editByHead = document.createElement("button");
+  editByHead.type = "button";
+  editByHead.textContent = "Edit";
+  editByHead.addEventListener("click", function () {
+    editPressed += 1;
+    parentBox.hidden = false;
+  });
+  const editRow = document.createElement("div");
+  editRow.appendChild(editHead);
+  editRow.appendChild(editByHead);
+  document.getElementById("editor").appendChild(editRow);
+  result = await ac.ensureAttribute("ViaHeading:");
+  assert(result.ok && result.strategy === "created the attribute",
+         "the heading's Edit opened the attributes: " + JSON.stringify(result));
+  assert(editPressed === 2, "both Edits were pressed: " + editPressed);
+  const headChip = document.querySelector('[aria-label="Remove ViaHeading: attribute"]');
+  assert(headChip, "the attribute was created through the heading");
+  if (headChip) headChip.remove();
+  editRow.remove();
+  parentBox.hidden = false;
+
   result = await ac.addValue("Card One");
   assert(result.ok && !result.skipped, "first card choice typed: " + JSON.stringify(result));
   result = await ac.addValue("Card Two");
@@ -2170,8 +2220,31 @@ function assert(condition, what) {
          "another name is not this value");
   cutChip.remove();
 
+  //  Continue raises the page's own question about the rows ("Add rows
+  //  automatically" / "Update automatically" - report-16's snapshot):
+  //  the run answers it from this click's dialog before waiting on the
+  //  grid.
+  const rowsDlg = document.createElement("div");
+  rowsDlg.setAttribute("role", "dialog");
+  rowsDlg.hidden = true;
+  const addRowsBtn = document.createElement("button");
+  addRowsBtn.type = "button";
+  addRowsBtn.textContent = "Add rows automatically";
+  addRowsBtn.addEventListener("click", function () {
+    dom.window.__rowsAnswered = (dom.window.__rowsAnswered || 0) + 1;
+    rowsDlg.hidden = true;
+  });
+  rowsDlg.appendChild(addRowsBtn);
+  document.getElementById("editor").appendChild(rowsDlg);
+  const openRowsDlg = function () { rowsDlg.hidden = false; };
+  document.getElementById("continueBtn").addEventListener("click", openRowsDlg);
+
   result = await ac.toGrid("Card One");
   assert(result.ok, "the combinations were opened: " + JSON.stringify(result));
+  assert(dom.window.__rowsAnswered === 1,
+         "the rows question was answered: " + dom.window.__rowsAnswered);
+  document.getElementById("continueBtn").removeEventListener("click", openRowsDlg);
+  rowsDlg.remove();
   assert(ac.gridReady("Card One") === true, "the grid is ready");
   assert(document.querySelectorAll("#gridBody tr").length === 2, "one row per card");
 
@@ -2213,6 +2286,25 @@ function assert(condition, what) {
   assert(chipRow && chipRow !== collideChip && !collideChip.contains(chipRow),
          "the row is not the chip: " + (chipRow && chipRow.tagName));
   collideChip.remove();
+
+  //  A row's own label is cut where the page shows it (report-16: every
+  //  row label stopped at about fifty characters): the full name still
+  //  finds the row, and the grid still reads as ready for it.
+  const longRowLabel = "#1 The Champs (Frank Robinson / Hank Bauer / Brooks Robinson) 1967 O-Pee-Chee";
+  const longTr = document.createElement("tr");
+  const longTd = document.createElement("td");
+  longTd.textContent = longRowLabel.slice(0, 50);
+  longTr.appendChild(longTd);
+  const longSku = document.createElement("td");
+  longSku.appendChild(document.createElement("input"));
+  longTr.appendChild(longSku);
+  document.getElementById("gridBody").appendChild(longTr);
+  assert(ac.gridReady(longRowLabel) === true,
+         "the grid is ready for the cut row's full name");
+  const cutFound = ac._helpers.rowFor(longRowLabel);
+  assert(cutFound === longTr,
+         "the cut row is the row: " + (cutFound && cutFound.tagName));
+  longTr.remove();
 
   const fileSelector = ac.fileInput("Card One");
   assert(/^\\[data-ac-mark=/.test(fileSelector), "the photo input is marked: " + fileSelector);

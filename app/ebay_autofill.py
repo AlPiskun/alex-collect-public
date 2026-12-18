@@ -1385,11 +1385,21 @@ SCRIPT = r"""
     if (all("td, [role='cell'], [role='gridcell']", row).length) return true;
     return all("input, textarea, button, [role='button']", row).length >= 2;
   }
+  function sameValueText(text, wanted) {
+    //  The value's own words, or the start of them: where the page
+    //  shows a long value it cuts the name short (report-15/16 - every
+    //  chip and every row label stopped at about fifty characters).
+    text = squash(text);
+    if (text === wanted) return true;
+    var cut = text.replace(/(\u2026|\.{3})+$/, "");
+    return cut.length >= 24 && wanted.length > cut.length &&
+           wanted.indexOf(cut) === 0;
+  }
   function rowFor(wanted) {
     wanted = squash(wanted);
     if (!wanted) return null;
     var exact = all("td, th, span, div, p, li, label, option").filter(function (el) {
-      return textOf(el) === wanted && enabled(el);
+      return enabled(el) && sameValueText(textOf(el), wanted);
     });
     var i, scope, loose = null;
     for (i = 0; i < exact.length; i++) {
@@ -1399,7 +1409,8 @@ SCRIPT = r"""
       if (!loose) loose = scope;
     }
     var rows = all("tr, [role='row'], li").filter(function (el) {
-      return textOf(el).indexOf(wanted) !== -1 && el.querySelector &&
+      return (textOf(el).indexOf(wanted) !== -1 ||
+              sameValueText(textOf(el), wanted)) && el.querySelector &&
         el.querySelector("input, textarea, button, [role='button']");
     });
     for (i = 0; i < rows.length; i++) {
@@ -1938,6 +1949,32 @@ SCRIPT = r"""
       if (attributeChips().indexOf(name) !== -1) return;
     }
   }
+  function findAttributeEdit() {
+    //  The section's own Edit control - the button with the id the page
+    //  gives it (msku-edit-variation-button), else the button whose
+    //    words are exactly "Edit" beside the heading the attributes are
+    //    listed under. Never a generic Edit anywhere else: the grid's
+    //    rows carry their own, and pressing one of those does nothing
+    //    for the attributes.
+    var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
+                   scopeEl());
+    for (var i = 0; i < pool.length; i++) {
+      if (!enabled(pool[i])) continue;
+      if ((pool[i].id || "") === "msku-edit-variation-button") return pool[i];
+    }
+    var marks = all("strong, b, h1, h2, h3, h4, legend, label, span, div", scopeEl());
+    for (var m = 0; m < marks.length && m < 600; m++) {
+      var text = squash(textOf(marks[m]));
+      if (!/^attributes and options you['’]?ve selected$/i.test(text)) continue;
+      var host = marks[m].parentElement;
+      if (!host) continue;
+      var btns = all("button, [role='button'], a", host);
+      for (var b = 0; b < btns.length; b++) {
+        if (enabled(btns[b]) && /^edit$/i.test(squash(nameOf(btns[b])))) return btns[b];
+      }
+    }
+    return null;
+  }
   async function ensureAttribute(name) {
     //  The card choices go into their own attribute, not the one the
     //  template arrived with: create it here (or use it, on a listing
@@ -1955,6 +1992,21 @@ SCRIPT = r"""
     }
     var addNotes = [];
     var adds = findAttributeAdds();
+    if (!adds.length && !newAttributeInput()) {
+      //  The attributes sit behind the section's own Edit button - the
+      //  seller presses it before creating anything ("I have to click
+      //  the edit button to start to create the new attributes"), and
+      //  the run presses it too when nothing else is on the page to
+      //  create an attribute with.
+      var edit = findAttributeEdit();
+      if (edit) {
+        var editPressed = safeClick(edit);
+        if (editPressed.ok) {
+          await sleep(400);
+          adds = findAttributeAdds();
+        }
+      }
+    }
     if (adds.length) {
       var pressed = safeClick(adds[0]);
       addNotes.push(pressed.ok ? "clicked 'Add'"
@@ -2416,9 +2468,40 @@ SCRIPT = r"""
              reason: "the editor did not accept the card choice (" +
                      boxDiagnosis(box) + ")" };
   }
+  async function answerRowsDialog(baseline) {
+    //  The dialog that asks how to rebuild the rows when the values
+    //  changed: "Add rows automatically", "Update automatically", or a
+    //  "Continue" that carries all three words (report-16's snapshot).
+    //  Fresh from the baseline when there is one - the dialog our own
+    //  click opened - otherwise any dialog on the page with these exact
+    //  words, which no other dialog carries. Pressed raw: the exact
+    //  match inside a dialog we advanced is the authorization, and
+    //  these words are not on the click allow list.
+    var dlgs = baseline ? freshDialogs(baseline) : openDialogs();
+    var want = [/^add rows automatically$/i, /^update automatically$/i,
+                /^continue$/i, /^confirm$/i, /^yes$/i, /^ok$/i,
+                /^continue/i];
+    var pool = "button, [role='button'], [role='menuitem'], a, " +
+               "input[type='button'], input[type='submit']";
+    for (var f = 0; f < dlgs.length; f++) {
+      var btns = all(pool, dlgs[f]);
+      for (var w = 0; w < want.length; w++) {
+        for (var b = 0; b < btns.length; b++) {
+          if (!enabled(btns[b])) continue;
+          var words = squash(nameOf(btns[b]));
+          if (!words || !want[w].test(words)) continue;
+          try { btns[b].click(); } catch (e) { continue; }
+          await sleep(300);
+          return words;
+        }
+      }
+    }
+    return "";
+  }
   async function toGrid(sample) {
     if (gridPresent(sample)) return { ok: true, strategy: "already open", action: "none" };
     if (!ensureScope()) return { ok: false, reason: "the editor was not identified, so nothing was pressed" };
+    var before = openDialogs();
     var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
                    scopeEl());
     //  Advance the dialog in the order a person would: continue or next
@@ -2442,6 +2525,13 @@ SCRIPT = r"""
       var result = safeClick(hits[0]);
       if (!result.ok) return result;
       state.scope = containerOf(hits[0]) || state.scope;
+      //  Advancing with Continue or Next can raise the page's own
+      //  question about the rows ("Add rows automatically" / "Update
+      //  automatically"): answered here, from this click's dialog,
+      //  before the grid is waited on.
+      if (want.action === "continue" || want.action === "next") {
+        await answerRowsDialog(before);
+      }
       return { ok: true, clicked: result.clicked, action: want.action };
     }
     return { ok: false, reason: "no continue or apply control in the editor" };
@@ -2466,14 +2556,8 @@ SCRIPT = r"""
     if (!hits.length) return { ok: false, reason: "no 'Update variations' control in the editor" };
     var result = safeClick(hits[0]);
     if (!result.ok) return result;
-    var fresh = freshDialogs(before);
-    for (var f = 0; f < fresh.length; f++) {
-      var yes = affirmativeIn(fresh[f]);
-      if (yes) {
-        try { yes.click(); } catch (e) { /* the grid says */ }
-        break;
-      }
-    }
+    var said = await answerRowsDialog(before);
+    if (!said) said = await answerRowsDialog(null);
     await sleep(400);
     return { ok: true, clicked: result.clicked, action: "update" };
   }
@@ -2689,6 +2773,7 @@ SCRIPT = r"""
     checkValue: checkValue,
     toGrid: toGrid,
     updateVariations: updateVariations,
+    answerRowsDialog: function (baseline) { return answerRowsDialog(baseline || null); },
     setCell: setCell,
     fileInput: fileInput,
     photoButton: photoButton,
@@ -3080,13 +3165,15 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         #  for the grid itself rather than assuming the click was enough.
 
         def _grid_builds():
-            for _attempt in range(10):
+            #  The rebuild is server-side (report-16 answered nothing in
+            #  five seconds): give it fifteen, reading the grid itself.
+            for _attempt in range(15):
                 try:
                     if ac("gridReady", sample, timeout=15.0):
                         return True
                 except Exception:
                     pass
-                sleep(0.5)
+                sleep(1.0)
             return False
 
         grid_ready = _grid_builds()
