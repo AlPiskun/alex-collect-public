@@ -2468,6 +2468,79 @@ SCRIPT = r"""
              reason: "the editor did not accept the card choice (" +
                      boxDiagnosis(box) + ")" };
   }
+  function progressBadge(message) {
+    //  Report-17: ninety seconds of typing with nothing moving on
+    //  screen, so the seller clicked Edit just to see something
+    //  happen. A small badge in the page's own corner carries the
+    //  line the run is on - the card choice being typed, the seconds
+    //  the rebuild has taken - floating above the page but never
+    //  taking a click (pointer-events: none), gone again when the
+    //  text is empty.
+    var text = squash(message);
+    var doc = document;
+    var host = doc.documentElement || doc.body;
+    if (!host) return { ok: false, reason: "no document to show it on" };
+    var badge = doc.getElementById("ac-progress-badge");
+    if (!text) {
+      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+      return { ok: true, hidden: true };
+    }
+    if (text.length > 64) text = text.slice(0, 63) + "…";
+    if (!badge) {
+      badge = doc.createElement("div");
+      badge.id = "ac-progress-badge";
+      badge.setAttribute("aria-hidden", "true");
+      badge.style.cssText = "position:fixed;right:18px;bottom:18px;" +
+        "z-index:2147483647;pointer-events:none;display:flex;" +
+        "align-items:center;gap:9px;background:#12529b;color:#fff;" +
+        "padding:9px 15px;border-radius:18px;" +
+        "font:600 13px/1.2 -apple-system,Segoe UI,sans-serif;" +
+        "box-shadow:0 3px 10px rgba(0,0,0,.35);max-width:70vw;";
+      var spin = doc.createElement("span");
+      spin.style.cssText = "width:13px;height:13px;flex:none;" +
+        "border:2px solid rgba(255,255,255,.35);border-top-color:#fff;" +
+        "border-radius:50%;animation:ac-badge-spin .8s linear infinite;";
+      badge.appendChild(spin);
+      var label = doc.createElement("span");
+      label.className = "ac-badge-text";
+      badge.appendChild(label);
+      var style = doc.createElement("style");
+      style.id = "ac-badge-style";
+      style.textContent = "@keyframes ac-badge-spin{to{transform:rotate(360deg)}}";
+      (doc.head || host).appendChild(style);
+      host.appendChild(badge);
+    }
+    var shown = badge.querySelector(".ac-badge-text");
+    if (shown) shown.textContent = text;
+    return { ok: true, shown: text };
+  }
+  function gridDiagnosis(sample) {
+    //  What the combinations area shows when the wait gives up
+    //  (report-17: the seller only ever saw "no variations were
+    //  available" after saving - the refusal itself has to carry
+    //  those words): the table's own words, its row count, and the
+    //  rows dialog if it is still open on the page.
+    var out = { ok: true, text: "", rows: 0, dialog: "" };
+    try {
+      var hs = headers();
+      var table = hs.length && hs[0].closest ? hs[0].closest("table") : null;
+      if (table) {
+        out.text = squash(table.textContent).slice(0, 200);
+        out.rows = all("tbody tr", table).length;
+      }
+      if (!out.text && document.body) {
+        var found = squash(document.body.textContent)
+          .match(/no variations[^.;]{0,90}/i);
+        if (found) out.text = squash(found[0]);
+      }
+      var dlgs = openDialogs();
+      if (dlgs.length) out.dialog = squash(dlgs[0].textContent).slice(0, 140);
+    } catch (error) {
+      out.ok = false;
+      out.reason = String(error && error.message || error);
+    }
+    return out;
+  }
   async function answerRowsDialog(baseline) {
     //  The dialog that asks how to rebuild the rows when the values
     //  changed: "Add rows automatically", "Update automatically", or a
@@ -2477,23 +2550,47 @@ SCRIPT = r"""
     //  words, which no other dialog carries. Pressed raw: the exact
     //  match inside a dialog we advanced is the authorization, and
     //  these words are not on the click allow list.
-    var dlgs = baseline ? freshDialogs(baseline) : openDialogs();
+    //  Polled rather than checked once (report-17): the page mounts
+    //  its rows question a beat AFTER the click, and one look taken
+    //  too early left the rebuild waiting on an answer that never
+    //  came. A dialog already open when we arrive counts too - but
+    //  only with the rows choice itself on it, since a stale generic
+    //  "Continue" belongs to another step and is not ours to press.
     var want = [/^add rows automatically$/i, /^update automatically$/i,
                 /^continue$/i, /^confirm$/i, /^yes$/i, /^ok$/i,
                 /^continue/i];
+    var rowsChoice = [/^add rows automatically$/i, /^update automatically$/i];
     var pool = "button, [role='button'], [role='menuitem'], a, " +
                "input[type='button'], input[type='submit']";
-    for (var f = 0; f < dlgs.length; f++) {
-      var btns = all(pool, dlgs[f]);
-      for (var w = 0; w < want.length; w++) {
+    async function press(dlg, words) {
+      var btns = all(pool, dlg);
+      for (var w = 0; w < words.length; w++) {
         for (var b = 0; b < btns.length; b++) {
           if (!enabled(btns[b])) continue;
-          var words = squash(nameOf(btns[b]));
-          if (!words || !want[w].test(words)) continue;
+          var text = squash(nameOf(btns[b]));
+          if (!text || !words[w].test(text)) continue;
           try { btns[b].click(); } catch (e) { continue; }
           await sleep(300);
-          return words;
+          return text;
         }
+      }
+      return "";
+    }
+    for (var attempt = 0; attempt < 8; attempt++) {
+      if (attempt) await sleep(300);
+      var dlgs = openDialogs();
+      var fresh = [], stale = [];
+      for (var d = 0; d < dlgs.length; d++) {
+        if (!baseline || baseline.indexOf(dlgs[d]) === -1) fresh.push(dlgs[d]);
+        else stale.push(dlgs[d]);
+      }
+      for (var f = 0; f < fresh.length; f++) {
+        var said = await press(fresh[f], want);
+        if (said) return said;
+      }
+      for (var s = 0; s < stale.length; s++) {
+        var strong = await press(stale[s], rowsChoice);
+        if (strong) return strong;
       }
     }
     return "";
@@ -2502,6 +2599,7 @@ SCRIPT = r"""
     if (gridPresent(sample)) return { ok: true, strategy: "already open", action: "none" };
     if (!ensureScope()) return { ok: false, reason: "the editor was not identified, so nothing was pressed" };
     var before = openDialogs();
+    var answered = "";
     var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
                    scopeEl());
     //  Advance the dialog in the order a person would: continue or next
@@ -2530,9 +2628,10 @@ SCRIPT = r"""
       //  automatically"): answered here, from this click's dialog,
       //  before the grid is waited on.
       if (want.action === "continue" || want.action === "next") {
-        await answerRowsDialog(before);
+        answered = await answerRowsDialog(before);
       }
-      return { ok: true, clicked: result.clicked, action: want.action };
+      return { ok: true, clicked: result.clicked, action: want.action,
+               answered: answered };
     }
     return { ok: false, reason: "no continue or apply control in the editor" };
   }
@@ -2559,7 +2658,8 @@ SCRIPT = r"""
     var said = await answerRowsDialog(before);
     if (!said) said = await answerRowsDialog(null);
     await sleep(400);
-    return { ok: true, clicked: result.clicked, action: "update" };
+    return { ok: true, clicked: result.clicked, action: "update",
+             answered: said || "" };
   }
   function fieldInput(row, field) {
     var cell = cellFor(row, field);
@@ -2774,6 +2874,8 @@ SCRIPT = r"""
     toGrid: toGrid,
     updateVariations: updateVariations,
     answerRowsDialog: function (baseline) { return answerRowsDialog(baseline || null); },
+    gridDiagnosis: function (sample) { return gridDiagnosis(sample); },
+    progressBadge: function (text) { return progressBadge(text || ""); },
     setCell: setCell,
     fileInput: fileInput,
     photoButton: photoButton,
@@ -2866,6 +2968,35 @@ def _trusted_retry(session, ac, label, fallback):
     return fallback
 
 
+def _grid_note(seen, opened, rebuild):
+    """The parenthetical on a grid refusal: what the grid area says, how
+    many rows it holds, whether the rows dialog is still open, and whether
+    the two rebuild asks were answered.
+
+    Report-17's seller only ever saw "no variations were available" after
+    saving - the run itself has to carry those words when it stops.
+    """
+    if not isinstance(seen, dict):
+        return ""
+    parts = []
+    text = squash(seen.get("text"))[:180]
+    if text:
+        parts.append("grid says: %s" % text)
+    rows = seen.get("rows")
+    if isinstance(rows, int):
+        parts.append("%d row%s" % (rows, "" if rows == 1 else "s"))
+    dialog = squash(seen.get("dialog"))[:120]
+    if dialog:
+        parts.append("rows dialog still open: %s" % dialog)
+    elif seen.get("ok") is not False:
+        parts.append("no rows dialog open")
+    for label, answer in (("after Continue", opened), ("after Update", rebuild)):
+        if isinstance(answer, dict) and "answered" in answer:
+            said = squash(answer.get("answered"))
+            parts.append("%s: %s" % (label, said or "nothing answered"))
+    return " (%s)" % "; ".join(parts) if parts else ""
+
+
 def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=None,
          executable=None, session=None, sleep=time.sleep, get=None):
     """Type ``rows`` into eBay's Edit variations form; return the run's report.
@@ -2884,6 +3015,21 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                       "on" if photos else "off"))
     report["log"] = str(trace.path) if trace.path else ""
 
+    badge_live = False
+
+    def badge(message):
+        #  The page's own corner badge (report-17: ninety seconds of
+        #  typing with nothing moving on screen): the same line the
+        #  status bar shows, in the window the seller is actually
+        #  watching. Quiet and best-effort - a run whose script never
+        #  installed simply never shows one.
+        if not badge_live or session is None:
+            return
+        try:
+            session.ac("progressBadge", message or "", timeout=5.0)
+        except Exception:
+            pass
+
     def say(message):
         #  The status bar keeps only the line it is on; the trace keeps all
         #  of them, in order, with the calls that produced them.
@@ -2893,6 +3039,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                 progress(message)
             except Exception:
                 pass
+        badge(message)
 
     session_error = None
     try:
@@ -2946,6 +3093,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             #  first real navigation would take ``__ac`` with it.
             try:
                 ensure()
+                badge_live = True
                 ready = ac("ready", timeout=15.0)
                 last_problem, repeats = "", 0
             except Exception as exc:
@@ -3167,7 +3315,10 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         def _grid_builds():
             #  The rebuild is server-side (report-16 answered nothing in
             #  five seconds): give it fifteen, reading the grid itself.
+            #  The wait ticks out loud (report-17: thirty silent seconds
+            #  is what made the seller click Edit mid-run).
             for _attempt in range(15):
+                say("Waiting for the combinations table… %ds" % (_attempt + 1))
                 try:
                     if ac("gridReady", sample, timeout=15.0):
                         return True
@@ -3177,16 +3328,23 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             return False
 
         grid_ready = _grid_builds()
+        rebuild = {}
         if not grid_ready:
             #  The page keeps the combinations the template had until it
             #  is told to rebuild them from the values just entered
             #  (report-15: forty stale rows, no row for any new value).
-            answer = ac("updateVariations", sample, timeout=20.0) or {}
-            if answer.get("ok"):
+            rebuild = ac("updateVariations", sample, timeout=20.0) or {}
+            if rebuild.get("ok"):
                 trace.write("asked the page to rebuild the combinations")
                 grid_ready = _grid_builds()
         if not grid_ready:
-            raise CDPError("the variation combinations did not appear on the page")
+            seen = {}
+            try:
+                seen = ac("gridDiagnosis", sample, timeout=10.0) or {}
+            except Exception:
+                seen = {}
+            raise CDPError("the variation combinations did not appear on the page"
+                           + _grid_note(seen, opened, rebuild))
         _step(report, "grid", True, opened.get("strategy") or opened.get("clicked", ""), say)
 
         for number, row in enumerate(rows, 1):
@@ -3297,6 +3455,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         _step(report, "stopped", False, report["error"], say)
         session_error = exc
         trace.write(traceback.format_exc())
+    badge("")                                      # the corner badge is done either way
     if session is not None and session_error is not None:
         snapshot = None
         try:
