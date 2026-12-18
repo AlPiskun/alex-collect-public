@@ -1045,6 +1045,42 @@ class FakeFillTests(unittest.TestCase):
         text = (folder / af.LOG_FILE).read_text(encoding="utf-8")
         self.assertIn("Waiting for the combinations table", text)
 
+    def test_a_value_box_that_takes_nothing_gets_the_sections_edit(self):
+        #  report-18: forty card choices typed into a box that held none
+        #  of them - the section was in view mode, and the seller's own
+        #  Edit click is what has always unstuck it. One press, then the
+        #  value is tried again.
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "ensureAttribute": {"ok": True},
+                     "addValue": {"ok": False, "retry": True,
+                                  "reason": "the editor did not accept the card choice "
+                                            "(typed into: msku-custom-option-input "
+                                            "(the box held nothing))"},
+                     "prepareValue": {"ok": True},
+                     "checkValue": {"ok": False,
+                                    "reason": "the editor did not accept the card choice "
+                                              "(the box held nothing)",
+                                    "box": {"held": "", "disabled": False,
+                                            "readonly": False, "visible": True,
+                                            "focused": True, "active": "",
+                                            "active_held": ""}}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        presses = [name for name, *_rest in session.calls
+                   if name == "pressAttributeEdit"]
+        self.assertEqual(len(presses), 1, "the Edit is pressed once: %r" % presses)
+        #  A box that held the text is a commit problem, not an Edit one:
+        #  pressing Edit over that would only close a working panel.
+        responses["checkValue"] = dict(
+            responses["checkValue"],
+            box={"held": "The Champs 1967 O-Pee-Chee", "disabled": False,
+                 "readonly": False, "visible": True, "focused": True,
+                 "active": "", "active_held": ""})
+        report, session, _folder = self.run_fill(responses, photos=False)
+        presses = [name for name, *_rest in session.calls
+                   if name == "pressAttributeEdit"]
+        self.assertEqual(presses, [], "a box that held the text is left alone")
+
     def test_a_page_that_never_loads_is_named_not_hung_on(self):
         report, _session, _folder = self.run_fill({"ready": {"ready": False}},
                                                   photos=False)
@@ -2444,6 +2480,22 @@ function assert(condition, what) {
   ac.progressBadge("");
   assert(!document.getElementById("ac-progress-badge"),
          "an empty line takes the badge away");
+
+  //  The section's Edit, pressed on its own (report-18: the value box
+  //  took none of the typing until the seller pressed it - the run
+  //  presses it too, once, when a box diagnoses as holding nothing).
+  const sectionEdit = document.createElement("button");
+  sectionEdit.id = "msku-edit-variation-button";
+  sectionEdit.textContent = "Edit";
+  let sectionPressed = 0;
+  sectionEdit.addEventListener("click", function () { sectionPressed += 1; });
+  document.getElementById("editor").appendChild(sectionEdit);
+  result = await ac.pressAttributeEdit();
+  assert(result.ok && sectionPressed === 1,
+         "the section Edit presses: " + JSON.stringify(result));
+  sectionEdit.remove();
+  result = await ac.pressAttributeEdit();
+  assert(!result.ok, "with no Edit on the page the press says so: " + JSON.stringify(result));
 
   result = ac._helpers.safeClick(document.getElementById("listItem"));
   assert(result.ok === false, "the List item button is refused by the script");

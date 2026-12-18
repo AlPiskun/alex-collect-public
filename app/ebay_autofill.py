@@ -1666,9 +1666,49 @@ SCRIPT = r"""
         if (name && near.indexOf(name) === -1) near.push(name);
       }
     }
+    var flags = [];
+    if (box.disabled) flags.push("disabled");
+    if (box.readOnly) flags.push("read-only");
+    if (!visible(box)) flags.push("not visible");
+    var active = document.activeElement;
+    var elsewhere = "";
+    if (active && active.nodeType === 1 && active !== box &&
+        !/^(body|html)$/i.test(active.tagName || "")) {
+      var activeName = squash(active.id || (active.getAttribute && active.getAttribute("name"))) ||
+                       squash(active.tagName).toLowerCase();
+      var activeHeld = squash(active.value);
+      elsewhere = "; focus is on " + activeName.slice(0, 40) +
+                  (activeHeld ? " (holding: " + activeHeld.slice(0, 40) + ")" : "");
+    }
     return "typed into: " + String(identity).slice(0, 80) +
-           (held ? " (holding: " + held.slice(0, 40) + ")" : "") +
+           (held ? " (holding: " + held.slice(0, 40) + ")" : " (the box held nothing)") +
+           (flags.length ? " [" + flags.join(", ") + "]" : "") +
+           elsewhere +
            (near.length ? "; buttons nearby: " + near.join(", ").slice(0, 160) : "");
+  }
+  function boxState(box) {
+    //  What the box and the page's focus were doing when the card choice
+    //  did not land - the fields the runner reads to decide whether the
+    //  section's Edit has to be pressed before trying again (report-18:
+    //  forty values typed into a box that held none of it, and the
+    //  seller's own "only after I clicked edit" in reports 16-17).
+    if (!box) return {};
+    var active = document.activeElement;
+    var state = {
+      held: squash(box.value),
+      disabled: !!box.disabled,
+      readonly: !!box.readOnly,
+      visible: visible(box),
+      focused: active === box,
+      active: "",
+      active_held: ""
+    };
+    if (active && active.nodeType === 1 && active !== box) {
+      state.active = squash(active.id || (active.getAttribute && active.getAttribute("name"))) ||
+                     squash(active.tagName).toLowerCase();
+      state.active_held = squash(active.value).slice(0, 60);
+    }
+    return state;
   }
   async function confirmNear(box) {
     //  The button that commits what is in the box. Nearest first: the
@@ -1975,6 +2015,22 @@ SCRIPT = r"""
     }
     return null;
   }
+  async function pressAttributeEdit() {
+    //  The section's own Edit, pressed on its own: the attributes sit
+    //  in view mode until it is pressed (the seller's "I have to click
+    //  the edit button to start to create the new attributes"), and a
+    //  value box inside a section that is only being displayed takes
+    //  none of the typing while looking perfectly healthy (report-18:
+    //  forty card choices, zero landed). One press, then the run looks
+    //  at the box again.
+    if (!ensureScope()) return { ok: false, reason: "the editor was not identified" };
+    var edit = findAttributeEdit();
+    if (!edit) return { ok: false, reason: "no section Edit on the page" };
+    var result = safeClick(edit);
+    if (!result.ok) return result;
+    await sleep(400);
+    return { ok: true, clicked: result.clicked };
+  }
   async function ensureAttribute(name) {
     //  The card choices go into their own attribute, not the one the
     //  template arrived with: create it here (or use it, on a listing
@@ -1998,14 +2054,8 @@ SCRIPT = r"""
       //  the edit button to start to create the new attributes"), and
       //  the run presses it too when nothing else is on the page to
       //  create an attribute with.
-      var edit = findAttributeEdit();
-      if (edit) {
-        var editPressed = safeClick(edit);
-        if (editPressed.ok) {
-          await sleep(400);
-          adds = findAttributeAdds();
-        }
-      }
+      var editResult = await pressAttributeEdit();
+      if (editResult.ok) adds = findAttributeAdds();
     }
     if (adds.length) {
       var pressed = safeClick(adds[0]);
@@ -2432,7 +2482,8 @@ SCRIPT = r"""
     blur(box);
     return { ok: false, retry: true,
              reason: "the editor did not accept the card choice (" +
-                     boxDiagnosis(box) + ")" };
+                     boxDiagnosis(box) + ")",
+             box: boxState(box) };
   }
   async function prepareValue(value) {
     //  Focus the box and select whatever is in it, so the browser's own
@@ -2466,7 +2517,8 @@ SCRIPT = r"""
     }
     return { ok: false,
              reason: "the editor did not accept the card choice (" +
-                     boxDiagnosis(box) + ")" };
+                     boxDiagnosis(box) + ")",
+             box: boxState(box) };
   }
   function progressBadge(message) {
     //  Report-17: ninety seconds of typing with nothing moving on
@@ -2876,6 +2928,7 @@ SCRIPT = r"""
     answerRowsDialog: function (baseline) { return answerRowsDialog(baseline || null); },
     gridDiagnosis: function (sample) { return gridDiagnosis(sample); },
     progressBadge: function (text) { return progressBadge(text || ""); },
+    pressAttributeEdit: function () { return pressAttributeEdit(); },
     setCell: setCell,
     fileInput: fileInput,
     photoButton: photoButton,
@@ -2965,7 +3018,29 @@ def _trusted_retry(session, ac, label, fallback):
         trusted = dict(trusted)
         trusted.setdefault("strategy", "typed with the browser's own keys")
         return trusted
+    #  The box's state at the moment the typing did not land travels with
+    #  the answer: the runner reads it to decide whether the section's Edit
+    #  has to be pressed before the value is tried again.
+    if isinstance(trusted.get("box"), dict) and trusted["box"]:
+        fallback = dict(fallback)
+        fallback["box"] = trusted["box"]
     return fallback
+
+
+def _box_is_dead(box):
+    """The value box was on the page but took none of the typing: hidden,
+    disabled, read-only, or empty after the browser's own keys went in.
+
+    That is the state the section's Edit fixes - the seller pressed it by
+    hand in reports 16-17 ("only after I clicked edit"), and report-18's
+    forty failures all diagnosed a box holding nothing. A box that *held*
+    the text is a different problem (the commit), not an Edit problem.
+    """
+    if not isinstance(box, dict) or not box:
+        return False
+    if box.get("disabled") or box.get("readonly") or box.get("visible") is False:
+        return True
+    return not squash(box.get("held"))
 
 
 def _grid_note(seen, opened, rebuild):
@@ -3247,6 +3322,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             return answer
 
         present, refused, newly, skipped = [], [], 0, 0
+        edit_pressed = False
         for number, row in enumerate(rows, 1):
             label = squash(row.get("label"))
             say("Card choice %d of %d: %s" % (number, len(rows), label))
@@ -3254,6 +3330,24 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                 answer = _enter(label)
             except Exception as exc:
                 answer = {"ok": False, "reason": squash(exc)}
+            if (not answer.get("ok") and not edit_pressed and
+                    _box_is_dead(answer.get("box"))):
+                #  The box is on the page and takes nothing (report-18:
+                #  forty card choices, zero landed): the section is in
+                #  view mode. Press its Edit once, the way the seller
+                #  does, and give this value another go before the run
+                #  moves on.
+                edit_pressed = True
+                say("The value box is not taking text - pressing the section's Edit…")
+                try:
+                    pressed = ac("pressAttributeEdit", timeout=10.0) or {}
+                except Exception:
+                    pressed = {}
+                if pressed.get("ok"):
+                    try:
+                        answer = _enter(label)
+                    except Exception as exc:
+                        answer = {"ok": False, "reason": squash(exc)}
             if answer.get("ok"):
                 present.append(label)
                 if answer.get("skipped"):
