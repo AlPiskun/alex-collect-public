@@ -2497,6 +2497,35 @@ function assert(condition, what) {
   result = await ac.pressAttributeEdit();
   assert(!result.ok, "with no Edit on the page the press says so: " + JSON.stringify(result));
 
+  //  The add-attribute panel can outlive its Cancel (report-19: it was
+  //  still open when the combinations gave up) - toGrid closes it before
+  //  Continue, and the diagnosis lists what is open.
+  document.getElementById("grid").hidden = true;
+  const staleAttr = document.createElement("div");
+  staleAttr.setAttribute("role", "dialog");
+  const attrTitle = document.createElement("div");
+  attrTitle.textContent = "Add variation attribute Cards Customized Add your own attribute";
+  const staleCancel = document.createElement("button");
+  staleCancel.type = "button";
+  staleCancel.textContent = "Cancel";
+  let attrCancelled = 0;
+  staleCancel.addEventListener("click", function () {
+    attrCancelled += 1;
+    staleAttr.hidden = true;
+  });
+  staleAttr.appendChild(attrTitle);
+  staleAttr.appendChild(staleCancel);
+  document.getElementById("editor").appendChild(staleAttr);
+  result = await ac.gridDiagnosis("Card One");
+  assert(Array.isArray(result.dialogs) &&
+         result.dialogs.some(function (text) { return /add variation attribute/i.test(text); }),
+         "the diagnosis lists what is open: " + JSON.stringify(result.dialogs));
+  result = await ac.toGrid("Card One");
+  assert(result.ok, "the combinations open past the stale panel: " + JSON.stringify(result));
+  assert(attrCancelled === 1, "the stale add-attribute panel was cancelled: " + attrCancelled);
+  assert(result.dismissed === 1, "the run says it dismissed a panel: " + JSON.stringify(result.dismissed));
+  staleAttr.remove();
+
   result = ac._helpers.safeClick(document.getElementById("listItem"));
   assert(result.ok === false, "the List item button is refused by the script");
   assert(!dom.window.__listed, "nothing published by the refusal");
