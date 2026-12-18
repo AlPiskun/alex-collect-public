@@ -766,6 +766,12 @@ class FakeFillTests(unittest.TestCase):
         #  every row got its three fields and its two photos
         self.assertEqual(sum(1 for name, *_rest in session.calls if name == "setCell"), 9)
         self.assertEqual(sum(1 for name, *_rest in session.calls if name == "set_files"), 3)
+        #  the page's corner badge carried every progress line and was
+        #  taken away again when the run ended (report-17)
+        badges = [rest[0] for name, *rest in session.calls
+                  if name == "progressBadge" and rest]
+        self.assertTrue(badges, "the run showed progress in the page")
+        self.assertEqual(badges[-1], ("",), "the badge was cleared at the end")
         saved = json.loads((folder / af.REPORT_FILE).read_text(encoding="utf-8"))
         self.assertEqual(saved["counts"]["fields"], 9)
 
@@ -1015,6 +1021,29 @@ class FakeFillTests(unittest.TestCase):
         self.assertIn("combinations did not appear", report["error"])
         self.assertTrue(any(name == "updateVariations"
                             for name, *_rest in session.calls))
+
+    def test_the_grid_refusal_says_what_the_page_showed(self):
+        #  report-17: the seller only ever saw "no variations were
+        #  available" after saving - the refusal has to carry those
+        #  words itself, and the wait has to tick out loud while it
+        #  runs.
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "ensureAttribute": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True, "strategy": "clicked Continue"},
+                     "gridReady": False,
+                     "updateVariations": {"ok": True,
+                                          "clicked": "Update variations"},
+                     "gridDiagnosis": {"ok": True,
+                                       "text": "no variations were available",
+                                       "rows": 0, "dialog": ""}}
+        report, session, folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("no variations were available", report["error"])
+        self.assertTrue(any(name == "gridDiagnosis"
+                            for name, *_rest in session.calls))
+        text = (folder / af.LOG_FILE).read_text(encoding="utf-8")
+        self.assertIn("Waiting for the combinations table", text)
 
     def test_a_page_that_never_loads_is_named_not_hung_on(self):
         report, _session, _folder = self.run_fill({"ready": {"ready": False}},
@@ -2332,6 +2361,89 @@ function assert(condition, what) {
          "Update variations was pressed: " + JSON.stringify(result));
   assert(ac.gridReady("Card One") === true, "the rebuilt grid is ready");
   updateBtn.remove();
+
+  //  Report-17: the page opens its rows question a beat AFTER the
+  //  click, and the rebuild waited forever on a dialog one early look
+  //  never saw. The answer is polled for - and a dialog already open
+  //  when the run arrives counts only with the rows choice on it: a
+  //  stale generic "Continue" belongs to another step.
+  document.getElementById("grid").hidden = true;
+  const lateDlg = document.createElement("div");
+  lateDlg.setAttribute("role", "dialog");
+  lateDlg.hidden = true;
+  const lateBtn = document.createElement("button");
+  lateBtn.type = "button";
+  lateBtn.textContent = "Update automatically";
+  lateBtn.addEventListener("click", function () {
+    dom.window.__rowsAnswered = (dom.window.__rowsAnswered || 0) + 1;
+    lateDlg.hidden = true;
+  });
+  lateDlg.appendChild(lateBtn);
+  document.getElementById("editor").appendChild(lateDlg);
+  const openLate = function () {
+    setTimeout(function () { lateDlg.hidden = false; }, 450);
+  };
+  document.getElementById("continueBtn").addEventListener("click", openLate);
+  result = await ac.toGrid("Card One");
+  assert(result.ok, "the combinations opened past a late dialog: " + JSON.stringify(result));
+  assert(dom.window.__rowsAnswered === 2,
+         "the late rows question was answered: " + dom.window.__rowsAnswered);
+  assert(result.answered === "Update automatically",
+         "the run says what it answered: " + JSON.stringify(result.answered));
+  document.getElementById("continueBtn").removeEventListener("click", openLate);
+  lateDlg.remove();
+
+  const staleDlg = document.createElement("div");
+  staleDlg.setAttribute("role", "dialog");
+  const staleBtn = document.createElement("button");
+  staleBtn.type = "button";
+  staleBtn.textContent = "Continue";
+  staleBtn.addEventListener("click", function () {
+    dom.window.__staleClicked = (dom.window.__staleClicked || 0) + 1;
+  });
+  staleDlg.appendChild(staleBtn);
+  document.getElementById("editor").appendChild(staleDlg);
+  result = await ac.answerRowsDialog([staleDlg]);
+  assert(result === "" && !dom.window.__staleClicked,
+         "a stale generic dialog is left to its own step: " + JSON.stringify(result));
+  staleBtn.textContent = "Add rows automatically";
+  result = await ac.answerRowsDialog([staleDlg]);
+  assert(result === "Add rows automatically" && dom.window.__staleClicked === 1,
+         "the rows choice on an open dialog is answered: " + JSON.stringify(result));
+  staleDlg.remove();
+
+  //  The refusal has to carry what the page showed (report-17: "no
+  //  variations were available" was seen only after saving), and the
+  //  corner badge is what keeps ninety seconds of typing from looking
+  //  like a hang.
+  let diag = ac.gridDiagnosis("Card One");
+  assert(diag.ok && diag.rows >= 1,
+         "the diagnosis counts the rows: " + JSON.stringify(diag));
+  assert(/Price/.test(diag.text),
+         "the diagnosis carries the table's words: " + diag.text);
+  document.getElementById("grid").hidden = true;
+  diag = ac.gridDiagnosis("Card One");
+  assert(diag.ok && diag.rows === 0, "no table, no rows: " + JSON.stringify(diag));
+  const emptyMsg = document.createElement("div");
+  emptyMsg.textContent = "No variations were available for this item.";
+  document.getElementById("editor").appendChild(emptyMsg);
+  diag = ac.gridDiagnosis("Card One");
+  assert(/no variations were available/i.test(diag.text),
+         "the empty-state words reach the report: " + diag.text);
+  emptyMsg.remove();
+  document.getElementById("grid").hidden = false;
+
+  result = ac.progressBadge("Card choice 3 of 40");
+  assert(result.ok, "the badge shows: " + JSON.stringify(result));
+  const badge = document.getElementById("ac-progress-badge");
+  assert(badge, "badge is on the page");
+  assert(/Card choice 3 of 40/.test(badge.textContent),
+         "the badge carries the line: " + badge.textContent);
+  assert(badge.style.pointerEvents === "none",
+         "the badge cannot take a click: " + badge.style.pointerEvents);
+  ac.progressBadge("");
+  assert(!document.getElementById("ac-progress-badge"),
+         "an empty line takes the badge away");
 
   result = ac._helpers.safeClick(document.getElementById("listItem"));
   assert(result.ok === false, "the List item button is refused by the script");

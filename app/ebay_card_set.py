@@ -396,6 +396,7 @@ def open_builder(parent, app, base, open_path):
                                       ebay_autofill.describe(rows), parent=win):
             return
         fill_button.configure(state='disabled')
+        progress.start(12)
         messages = queue.Queue()
         def work():
             try:
@@ -413,6 +414,7 @@ def open_builder(parent, app, base, open_path):
                 win.after(150, poll); return
             if kind == 'progress':
                 status.set(str(payload)); win.after(1, poll); return
+            progress.stop()
             fill_button.configure(state='normal')
             if error:
                 messagebox.showerror('Fill the eBay form', error, parent=win); return
