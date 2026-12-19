@@ -2791,11 +2791,53 @@ function assert(condition, what) {
          "the cut name still finds its row: " + JSON.stringify(cutHandle));
   cutRow.remove();
 
-  //  What a dead click left behind, once per run, for the trace.
+  //  What a dead click left behind, once per run, for the trace -
+  //  and whether the option rows are on the page at all: the
+  //  "(0/12 photos)" count is the section's own signature
+  //  (report-31: controls were listed, rows never counted).
   const panelScan = ac.photoPanelScan();
   assert(panelScan && /"files"/.test(panelScan),
          "the panel scan reports what is on the page: " +
          String(panelScan).slice(0, 80));
+  const rowA = document.createElement("div");
+  rowA.textContent = "Alpha (0/12 photos) Upload";
+  const rowB = document.createElement("div");
+  rowB.textContent = "Beta (1/2 photos) Upload";
+  document.getElementById("editor").appendChild(rowA);
+  document.getElementById("editor").appendChild(rowB);
+  const rowScan = ac.photoPanelScan();
+  assert(rowScan && /"rows":2/.test(rowScan),
+         "the panel scan counts the option rows: " +
+         String(rowScan).slice(0, 200));
+  rowA.remove();
+  rowB.remove();
+
+  //  The handle carries the CONTROL it would press, not just its
+  //  container - report-31 could not tell which element the click
+  //  landed on (a grid checkbox? the Upload button?).
+  const ctlRow = document.createElement("div");
+  ctlRow.textContent = "Card Three (0/12 photos) ";
+  const ctlUpload = document.createElement("button");
+  ctlUpload.type = "button";
+  ctlUpload.textContent = "Upload photos";
+  ctlRow.appendChild(ctlUpload);
+  document.getElementById("editor").appendChild(ctlRow);
+  const ctlHandle = ac.photoHandleFor("Card Three");
+  assert(ctlHandle && ctlHandle.ok && ctlHandle.control &&
+         /button/i.test(ctlHandle.control),
+         "the handle carries the control's own markup: " +
+         JSON.stringify(ctlHandle).slice(0, 180));
+  //  The control's box, for the trusted mouse - hover first, and
+  //  never trust a point from a frame we cannot climb out of.
+  const ctlBox = ctlHandle && ctlHandle.selector
+    ? ac.boxFor(ctlHandle.selector) : null;
+  assert(ctlBox && typeof ctlBox.x === "number" &&
+         typeof ctlBox.w === "number" && typeof ctlBox.safe === "boolean",
+         "the control's box is measured: " + JSON.stringify(ctlBox));
+  ctlRow.remove();
+  const noBox = ac.boxFor('[data-ac-mark="ac-does-not-exist"]');
+  assert(noBox === null,
+         "no box for a control that is not there: " + JSON.stringify(noBox));
 
   //  The page keeps the combinations the template had until it is told to
   //  rebuild them from the values just entered (report-15): "Update
