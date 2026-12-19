@@ -830,6 +830,63 @@ class Session:
         call = "__ac.%s(%s)" % (name, ", ".join(json.dumps(arg) for arg in args))
         return self.js(call, timeout=timeout)
 
+    def press_top_save(self, timeout=6.0):
+        """Press the listing form's bare Save - the click the seller
+        quotes the refusal from (report-22). Never a compound word:
+        "Save and publish" / "Save and exit" are not ours to press.
+        Returns the button's words, or "" when there is none."""
+        expression = (
+            "(function () { try {"
+            " var pool = document.querySelectorAll("
+            "  'button, [role=\"button\"], a, input[type=\"button\"], input[type=\"submit\"]');"
+            " for (var i = 0; i < pool.length; i++) {"
+            "   var el = pool[i];"
+            "   if (el.disabled) continue;"
+            "   var label = String(el.textContent ||"
+            "     el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ');"
+            "   if (!/^save( draft)?$/i.test(label)) continue;"
+            "   el.click();"
+            "   return label;"
+            " }"
+            " return '';"
+            " } catch (error) { return ''; } })()")
+        try:
+            return squash(self.conn.evaluate(expression, timeout=timeout) or "")
+        except CDPError:
+            return ""
+
+    def page_state_top(self, timeout=6.0):
+        """What the listing form outside the editor's frame says: the
+        refusal sentence if it is up, the Save buttons it offers, and
+        a snippet of its variation wording - the state the seller's own
+        click runs into (report-25: nothing caught in-frame, so the
+        answer, if any, lives out here)."""
+        expression = (
+            "(function () { try {"
+            " var out = {refusal: '', saves: [], variation: ''};"
+            " if (!document.body) return out;"
+            " var text = document.body.textContent || '';"
+            " var m = text.match(/variations are not available[^]{0,8}because[^]{0,200}/i);"
+            " if (m) out.refusal = String(m[0]).slice(0, 220);"
+            " var pool = document.querySelectorAll("
+            "  'button, [role=\"button\"], a, input[type=\"button\"], input[type=\"submit\"]');"
+            " for (var i = 0; i < pool.length && out.saves.length < 8; i++) {"
+            "   var label = String(pool[i].textContent ||"
+            "     pool[i].getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ');"
+            "   if (/^save(\\s+draft)?$/i.test(label)) out.saves.push(label.slice(0, 40));"
+            " }"
+            " var v = text.match(/[^]{0,60}variation[^]{0,140}/i);"
+            " if (v) out.variation = String(v[0]).replace(/\\s+/g, ' ').slice(0, 180);"
+            " return out;"
+            " } catch (error) {"
+            "  return {refusal: '', saves: [], variation: ''};"
+            " } })()")
+        try:
+            state = self.conn.evaluate(expression, timeout=timeout)
+            return state if isinstance(state, dict) else {}
+        except CDPError:
+            return {}
+
     def page_refusal_top(self, timeout=6.0):
         """eBay's refusal sentence on the TOP document.
 
@@ -2845,6 +2902,22 @@ SCRIPT = r"""
           .match(/variations are not available[^]{0,8}because[^]{0,200}/i);
         if (refusal) out.error = squash(refusal[0]).slice(0, 220);
       }
+      //  Every button the editor is showing - the controls the run has
+      //  to choose from, in the words the page gives them (report-25:
+      //  with no panel open there was no way to tell what Save, if any,
+      //  the values section offers).
+      var pressed = {}, buttons = [];
+      var pool = all("button, [role='button'], a", scopeEl());
+      for (var b2 = 0; b2 < pool.length && buttons.length < 40; b2++) {
+        if (!enabled(pool[b2]) || !visible(pool[b2])) continue;
+        var words = squash(nameOf(pool[b2]) || textOf(pool[b2]));
+        if (!words || words.length > 40) continue;
+        var key = words.toLowerCase();
+        if (pressed[key]) continue;
+        pressed[key] = true;
+        buttons.push(words);
+      }
+      out.buttons = buttons;
       out.dialogs = dialogTexts();
     } catch (error) {
       out.ok = false;
@@ -3074,6 +3147,32 @@ SCRIPT = r"""
                     : (dismissed.closed ? "cancelled" : ""),
              pageSaid: pageSaid,
              dialogs: dialogTexts() };
+  }
+  async function pressSectionSave() {
+    //  The editor's own bare Save - the commit at the end of the
+    //  seller's "…type → save" (report-16's flow). With the Edit-first
+    //  door (3.78) no panel is open to carry a Save anymore, so
+    //  nothing was committing the forty before Continue (report-25:
+    //  values listed 40, zero rows, no dialog, no refusal anywhere).
+    //  Bare "^save$" only - never "Save and exit", which closes the
+    //    tool. Raw press: the exact word inside the editor is the
+    //  authorization, and "^save" is on the click allow list.
+    if (!ensureScope()) return { ok: false, reason: "the editor was not identified" };
+    var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
+                   scopeEl());
+    for (var i = 0; i < pool.length; i++) {
+      var el = pool[i];
+      if (!enabled(el) || !visible(el)) continue;
+      var label = squash(nameOf(el) || textOf(el));
+      if (!/^save$/i.test(label)) continue;
+      var hit = safeClick(el);
+      if (hit.ok) {
+        await sleep(600);
+        return { ok: true, clicked: hit.clicked };
+      }
+      return { ok: false, reason: squash(hit.reason || "") };
+    }
+    return { ok: false, reason: "no bare Save control in the editor" };
   }
   async function applyVariations() {
     //  Apply is the button that *commits* the variations - the runner
@@ -3316,6 +3415,7 @@ SCRIPT = r"""
     progressBadge: function (text) { return progressBadge(text || ""); },
     pressAttributeEdit: function () { return pressAttributeEdit(); },
     applyVariations: function () { return applyVariations(); },
+    pressSectionSave: function () { return pressSectionSave(); },
     setCell: setCell,
     fileInput: fileInput,
     photoButton: photoButton,
@@ -3431,13 +3531,16 @@ def _box_is_dead(box):
     return not squash(box.get("held"))
 
 
-def _grid_note(seen, opened, rebuild):
+def _grid_note(seen, opened, rebuild, phases=None):
     """The parenthetical on a grid refusal: what the grid area says, how
     many rows it holds, whether the rows dialog is still open, and whether
     the two rebuild asks were answered.
 
     Report-17's seller only ever saw "no variations were available" after
     saving - the run itself has to carry those words when it stops.
+    ``phases`` is the row count at each step of the run: the bisect that
+    says which press, if any, emptied the grid (report-25: 0 rows from
+    the first look to the last).
     """
     if not isinstance(seen, dict):
         return ""
@@ -3465,6 +3568,12 @@ def _grid_note(seen, opened, rebuild):
     values = seen.get("values") if isinstance(seen, dict) else None
     if isinstance(values, int):
         parts.append("values listed: %d" % values)
+    buttons = seen.get("buttons") if isinstance(seen, dict) else None
+    if isinstance(buttons, list) and buttons:
+        parts.append("buttons: " +
+                     ", ".join(squash(item)[:24] for item in buttons[:10]))
+    if phases:
+        parts.append("phases: " + ", ".join(str(item) for item in phases))
     for label, answer in (("after Continue", opened), ("after Update", rebuild)):
         if isinstance(answer, dict) and "answered" in answer:
             said = squash(answer.get("answered"))
@@ -3582,6 +3691,23 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
     def _refused(where, said):
         return CDPError("eBay refused the variations (%s) - the page said: %s"
                         % (where, said))
+
+    phases = []
+
+    def _rows_now(where):
+        """The combinations table's row count at this step - the bisect
+        that says which press, if any, emptied the grid (report-25:
+        zero from the first look to the last, so nothing built rows)."""
+        try:
+            diag = ac("gridDiagnosis", "", attribute, timeout=10.0) or {}
+            rows = diag.get("rows") if isinstance(diag, dict) else None
+        except Exception:
+            rows = None
+        if not isinstance(rows, int):
+            rows = -1
+        phases.append("%s=%d" % (where, rows))
+        trace.write("grid rows %s: %d" % (where, rows))
+        return rows
 
     try:
         if session is None:
@@ -3726,6 +3852,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                            "choices were not entered."
                            % (attribute, answer.get("reason") or "no field found"))
         _step(report, "attribute", True, answer.get("strategy", ""), say)
+        _rows_now("open")
 
         #  The attribute the template arrives with holds the previous
         #  set's values - what the combinations would multiply the new
@@ -3764,6 +3891,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             if squash(note).startswith("the page said:"):
                 cleanup_detail += "; " + squash(note)[:220]
         _step(report, "cleanup", True, cleanup_detail, say)
+        _rows_now("cleanup")
 
         def _enter(label):
             #  One card choice, one full attempt: page script first, then
@@ -3858,6 +3986,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         if not present:
             raise CDPError("no card choices were entered - check the variations "
                            "dialog on screen and run Fill again")
+        _rows_now("values")
 
         #  The template's last value goes now that the new cards are in -
         #  exactly that one, nothing else (clearOptions' ``only``), so the
@@ -3875,6 +4004,25 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                "not entered."
                                % (last.get("reason") or "no control found"))
             trace.write("the template's last values are gone")
+
+        #  The seller's own last step before the grid: Save ("…type →
+        #  save", report-16). With the Edit-first door no panel is open
+        #  to carry one anymore, and nothing else committed the forty
+        #  to the listing (report-25: values listed 40, zero rows, no
+        #  refusal anywhere - the commit itself was missing). A bare
+        #  Save in the editor only; the refusal, if this is the draw,
+        #  is caught on both documents right after the press.
+        save_answer = ac("pressSectionSave", timeout=15.0) or {}
+        if save_answer.get("ok"):
+            trace.write("the editor's Save pressed (%s)"
+                        % squash(save_answer.get("clicked") or ""))
+            caught = _save_watch("the editor's Save")
+            if caught:
+                raise _refused("the editor's Save", caught)
+        else:
+            trace.write("no editor Save: %s"
+                        % squash(save_answer.get("reason") or ""))
+        _rows_now("saved")
 
         #  A value that is actually on the page, not the first row of the
         #  template: report-15 waited on a card choice that had failed to
@@ -3915,6 +4063,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             return False
 
         grid_ready = _grid_builds()
+        _rows_now("after Continue")
         applied = {}
         if not grid_ready and not committed:
             #  Continue and Update variations both come back with an
@@ -3940,6 +4089,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                 if caught:
                     raise _refused("Update variations", caught)
                 grid_ready = _grid_builds()
+                _rows_now("after Update")
         if not grid_ready:
             seen = {}
             try:
@@ -3947,8 +4097,43 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                           timeout=10.0) or {}
             except Exception:
                 seen = {}
+            #  The seller's own last click: the listing form's Save.
+            #  The refusal they quoted comes from THERE - pressed here,
+            #  both documents are watched while it lands, and the
+            #  listing form's own words are read back either way.
+            top_save = ""
+            try:
+                top_save = session.press_top_save()
+            except Exception:
+                top_save = ""
+            caught = ""
+            if top_save:
+                trace.write("the listing form's Save pressed: %s" % top_save)
+                for _tick in range(6):
+                    sleep(0.8)
+                    caught = _save_watch("the listing form's Save")
+                    if caught:
+                        break
+            else:
+                trace.write("no bare Save on the listing form")
+            if caught:
+                raise _refused("the listing form's Save", caught)
+            state_note = ""
+            try:
+                state = session.page_state_top() or {}
+                if isinstance(state, dict):
+                    bits = []
+                    if squash(state.get("refusal")):
+                        bits.append("refusal: " + squash(state["refusal"]))
+                    if squash(state.get("variation")):
+                        bits.append(squash(state["variation"]))
+                    if bits:
+                        state_note = "; listing form: " + " | ".join(bits)[:300]
+            except Exception:
+                state_note = ""
             raise CDPError("the variation combinations did not appear on the page"
-                           + _grid_note(seen, opened, rebuild))
+                           + _grid_note(seen, opened, rebuild, phases)
+                           + state_note)
         _step(report, "grid", True, opened.get("strategy") or opened.get("clicked", ""), say)
 
         for number, row in enumerate(rows, 1):

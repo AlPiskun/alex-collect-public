@@ -1104,6 +1104,9 @@ class FakeFillTests(unittest.TestCase):
         #  earlier seam caught them (the save-time path has its own
         #  test: a refusal at the door stops before anything is typed)
         self.assertIn("page says", report["error"])
+        #  …and the row count at each step: the bisect that says which
+        #  press emptied the grid (report-25: zero from open to end)
+        self.assertIn("phases:", report["error"])
         self.assertTrue(any(name == "gridDiagnosis"
                             for name, *_rest in session.calls))
         text = (folder / af.LOG_FILE).read_text(encoding="utf-8")
@@ -2729,6 +2732,14 @@ function assert(condition, what) {
   diag = ac.gridDiagnosis("Card One", "Counted");
   assert(diag.values === 2,
          "the value count reaches the diagnosis: " + JSON.stringify(diag.values));
+  //  …and every button the editor is showing, in the page's own words
+  //  (report-25: with no panel open there was no way to tell what
+  //  Save, if any, the values section offers).
+  assert(Array.isArray(diag.buttons) && diag.buttons.length > 0,
+         "the visible buttons reach the diagnosis: " +
+         JSON.stringify(diag.buttons));
+  assert(diag.buttons.some(function (w) { return /^Continue$/i.test(w); }),
+         "the Continue button is among them: " + JSON.stringify(diag.buttons));
   countPanel.remove();
 
   //  report-22/23: eBay's refusal lives in a toast that dies in
@@ -2766,6 +2777,34 @@ function assert(condition, what) {
   const echoNode = document.getElementById("acEcho");
   if (echoNode) echoNode.remove();
   probeBox.value = "";
+
+  //  report-25: with no panel open nothing committed the forty - the
+  //  seller's flow ends "…type → save". A bare Save in the editor is
+  //  the commit; "Save and exit" closes the tool and is never ours
+  //  to press.
+  const bareSave = document.createElement("button");
+  bareSave.type = "button";
+  bareSave.textContent = "Save";
+  let bareSaved = 0;
+  bareSave.addEventListener("click", function () { bareSaved += 1; });
+  const exitSave = document.createElement("button");
+  exitSave.type = "button";
+  exitSave.textContent = "Save and exit";
+  let exitSaved = 0;
+  exitSave.addEventListener("click", function () { exitSaved += 1; });
+  //  First in the editor's own order: the fixture carries a static
+  //  "Save" (the attribute form's) further down, and the first bare
+  //  Save wins.
+  editor.insertBefore(bareSave, editor.firstChild);
+  editor.appendChild(exitSave);
+  result = await ac.pressSectionSave();
+  assert(result.ok && result.clicked === "Save",
+         "the bare Save presses: " + JSON.stringify(result));
+  assert(bareSaved === 1 && exitSaved === 0,
+         "only the bare Save, never 'Save and exit': bare=" + bareSaved +
+         " exit=" + exitSaved);
+  bareSave.remove();
+  exitSave.remove();
 
   result = ac.progressBadge("Card choice 3 of 40");
   assert(result.ok, "the badge shows: " + JSON.stringify(result));
