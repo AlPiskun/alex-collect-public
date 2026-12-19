@@ -2551,7 +2551,49 @@ function assert(condition, what) {
   assert(result.ok, "the combinations open past the stale panel: " + JSON.stringify(result));
   assert(attrCancelled === 1, "the stale add-attribute panel was cancelled: " + attrCancelled);
   assert(result.dismissed === 1, "the run says it dismissed a panel: " + JSON.stringify(result.dismissed));
+  assert(result.panel === "cancelled",
+         "the run says the panel had nothing to save: " + JSON.stringify(result.panel));
   staleAttr.remove();
+
+  //  report-21: the panel the run opened to reach the values holds the
+  //  deletions and the forty card choices - Cancel throws them away, so
+  //  before Continue the panel is *saved* (the seller's own flow ends
+  //  "+Add, popup, type, save"), and the run says which it did.
+  document.getElementById("grid").hidden = true;
+  const savedAttr = document.createElement("div");
+  savedAttr.setAttribute("role", "dialog");
+  const savedTitle = document.createElement("div");
+  savedTitle.textContent = "Add variation attribute Cards Customized Add your own attribute";
+  const savedSave = document.createElement("button");
+  savedSave.type = "button";
+  savedSave.textContent = "Save";
+  let attrSaved = 0;
+  savedSave.addEventListener("click", function () {
+    attrSaved += 1;
+    savedAttr.hidden = true;
+  });
+  const savedCancel = document.createElement("button");
+  savedCancel.type = "button";
+  savedCancel.textContent = "Cancel";
+  let attrCancelTried = 0;
+  savedCancel.addEventListener("click", function () {
+    attrCancelTried += 1;
+    savedAttr.hidden = true;
+  });
+  savedAttr.appendChild(savedTitle);
+  savedAttr.appendChild(savedSave);
+  savedAttr.appendChild(savedCancel);
+  document.getElementById("editor").appendChild(savedAttr);
+  result = await ac.toGrid("Card One");
+  assert(result.ok, "the combinations open past the panel: " + JSON.stringify(result));
+  assert(attrSaved === 1 && attrCancelTried === 0,
+         "the panel was saved, not cancelled: save=" + attrSaved +
+         " cancel=" + attrCancelTried);
+  assert(result.panel === "saved",
+         "the run says the panel was saved: " + JSON.stringify(result.panel));
+  assert(result.dismissed === 1,
+         "the saved panel counts as dismissed: " + JSON.stringify(result.dismissed));
+  savedAttr.remove();
 
   //  Apply commits the values to the listing (report-20: Continue and
   //  Update variations both came back to an "Add variation attribute"
