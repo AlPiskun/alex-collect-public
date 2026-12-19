@@ -2241,7 +2241,7 @@ SCRIPT = r"""
     }
     return null;
   }
-  async function clearOptions(name) {
+  async function clearOptions(name, opts) {
     //  The template's own values, deleted before the new cards go in:
     //  the directed destructive clicks of this run - one per value,
     //  each on a control whose words are exactly "Remove <value> option"
@@ -2251,11 +2251,20 @@ SCRIPT = r"""
     //  yes/no the page raises about losing the value's rows is answered
     //  only when it appeared from this click, and only with its own
     //  affirmative control. Every step is kept for the failure line.
+    //
+    //  Two shapes, both keeping the attribute from ever reaching zero
+    //  while a save can happen (report-22: a save with no values in it
+    //  is what left the draft a listing eBay now refuses variations on -
+    //  "the original listing did not include them. To use variations,
+    //  create a new listing."): ``keep`` leaves that many of the listed
+    //  values standing for the run to delete once the new cards are in,
+    //  and ``only`` deletes exactly the values named - nothing else is
+    //  ever touched.
     name = squash(name);
     if (!name) return { ok: false, reason: "empty attribute name" };
+    opts = opts || {};
     ensureScope();
     var notes = [];
-    var doorBaseline = openDialogs();
     var openedDoor = false;
     var probe = optionRemoveButtons(name);
     //  The controls can be behind the panel's own opener. The run
@@ -2337,8 +2346,27 @@ SCRIPT = r"""
       var hit = OPTION_REMOVE.exec(squash(el.getAttribute("aria-label")));
       return hit ? hit[1] : "";
     }).filter(Boolean);
+    var targets = seen;
+    if (opts.only && opts.only.length) {
+      var asked = opts.only.map(squash).filter(Boolean);
+      var missing = asked.filter(function (value) {
+        return seen.indexOf(value) === -1;
+      });
+      if (missing.length) {
+        return { ok: false, removed: 0, values: [], notes: notes,
+                 reason: "'" + missing[0].slice(0, 40) + "' is not among the " +
+                         "values listed for '" + name + "' (" + seen.length +
+                         " listed" + (seen.length ? ": " + seen.slice(0, 3).join(", ") :
+                                     "; none at all") + ")" };
+      }
+      targets = seen.filter(function (value) {
+        return asked.indexOf(value) !== -1;
+      });
+    }
+    var keep = Math.max(0, parseInt(opts.keep, 10) || 0);
+    var quota = Math.max(targets.length - keep, 0);
     var removed = [];
-    while (removed.length < 150) {
+    while (removed.length < quota && removed.length < 150) {
       var buttons;
       if (panel && panel.isConnected) {
         buttons = optionRemovesIn(panel);
@@ -2348,10 +2376,23 @@ SCRIPT = r"""
         buttons = derived.buttons;
       }
       if (!buttons.length) break;
-      var target = buttons[0];
-      var label = squash(target.getAttribute("aria-label"));
-      var hit = OPTION_REMOVE.exec(label);
-      var value = hit ? hit[1] : label;
+      //  The next value this call was asked to delete - never a new
+      //  card's control that happens to be first in the list (only/
+      //  keep narrow the target set; the default is every value here).
+      var target = null, label = "", value = "";
+      for (var b = 0; b < buttons.length; b++) {
+        var tryLabel = squash(buttons[b].getAttribute("aria-label"));
+        var tryHit = OPTION_REMOVE.exec(tryLabel);
+        var tryValue = tryHit ? tryHit[1] : tryLabel;
+        if (targets.indexOf(tryValue) !== -1 &&
+            removed.indexOf(tryValue) === -1) {
+          target = buttons[b];
+          label = tryLabel;
+          value = tryValue;
+          break;
+        }
+      }
+      if (!target) break;
       if (!enabled(target)) {
         return { ok: false, removed: removed.length, values: removed.slice(0, 8),
                  notes: notes,
@@ -2415,21 +2456,46 @@ SCRIPT = r"""
       }
       removed.push(value);
     }
-    //  Every value listed at the start must have lost its control -
-    //  checked page-wide by the exact words, so a control the page
-    //  moved out of the panel cannot pass as deleted, and another
+    //  The panel this run opened stays open: its Cancel never closed it
+    //  on the live page (report-21: four presses, "stayed open") and,
+    //  worse, Cancel hides the value editor the new card choices are
+    //  typed into (report-21/22: every box read [not visible]). The new
+    //  values go into this open editor, and toGrid's Save commits them -
+    //  the seller's own flow ends in save, never cancel.
+    if (openedDoor) {
+      notes.push("left the value editor open for the new values");
+    }
+    //  Every value this call was asked to delete must have lost its
+    //  control - checked page-wide by the exact words, so a control the
+    //  page moved out of the panel cannot pass as deleted, and another
     //  attribute's values are never in the arithmetic.
     var pool = all("button, [role='button']", scopeEl());
     var left = [];
-    for (var s = 0; s < seen.length; s++) {
-      var wanted = "Remove " + seen[s] + " option";
+    for (var s = 0; s < targets.length; s++) {
+      var wantedLabel = "Remove " + targets[s] + " option";
       for (var p = 0; p < pool.length; p++) {
         if (enabled(pool[p]) &&
-            squash(pool[p].getAttribute && pool[p].getAttribute("aria-label")) === wanted) {
-          left.push(seen[s]);
+            squash(pool[p].getAttribute && pool[p].getAttribute("aria-label")) === wantedLabel) {
+          left.push(targets[s]);
           break;
         }
       }
+    }
+    if (keep) {
+      //  The values left standing are the ones the run comes back for
+      //  once the new cards are in - the attribute is never without
+      //  values while a save can happen (report-22: a save with no
+      //  values is what eBay refuses variations on afterwards).
+      if (left.length > keep) {
+        return { ok: false, removed: removed.length, values: removed.slice(0, 8),
+                 notes: notes,
+                 reason: "'" + left.slice(0, 3).join("', '") + "' still " +
+                         (left.length > 1 ? "have" : "has") + " a delete control after " +
+                         removed.length + " were deleted - " + keep +
+                         " was to be left standing" };
+      }
+      return { ok: true, removed: removed.length, values: removed.slice(0, 8),
+               kept: left, notes: notes };
     }
     if (left.length) {
       return { ok: false, removed: removed.length, values: removed.slice(0, 8),
@@ -2438,71 +2504,49 @@ SCRIPT = r"""
                        (left.length > 1 ? "have" : "has") + " a delete control after " +
                        removed.length + " were deleted - the list did not end" };
     }
-    //  If this run opened the panel, this run closes it - with the
-    //  dialog's own Cancel, pressed raw (as removeAttribute presses its
-    //  own): the click rule refuses "Cancel" by wording, and the exact
-    //  match inside the dialog our Add opened is the authorization. A
-    //  panel that was already open stays as it was found.
-    if (openedDoor) {
-      var closing = freshDialogs(doorBaseline);
-      for (var f = 0; f < closing.length; f++) {
-        var cancels = all("button, [role='button']", closing[f]);
-        for (var k = 0; k < cancels.length; k++) {
-          if (!enabled(cancels[k])) continue;
-          if (/^cancel$/i.test(squash(nameOf(cancels[k])))) {
-            try { cancels[k].click(); } catch (e) { /* noted below either way */ }
-            notes.push("closed the panel with 'Cancel'");
-            break;
-          }
-        }
-      }
-      await sleep(400);
-      //  …and it has to be *down* (report-19: the "Add variation
-      //  attribute" panel was still on the page when the combinations
-      //  gave up - every later step ran underneath it). While it stays,
-      //  press Cancel again, and say so if it never goes.
-      var panelWords = /add variation attribute|add your own attribute/i;
-      for (var shut = 0; shut < 3; shut++) {
-        var lingering = freshDialogs(doorBaseline).filter(function (dlg) {
-          return panelWords.test(textOf(dlg));
-        });
-        if (!lingering.length) break;
-        for (var g = 0; g < lingering.length; g++) {
-          var again = all("button, [role='button']", lingering[g]);
-          for (var n = 0; n < again.length; n++) {
-            if (!enabled(again[n])) continue;
-            if (/^cancel$/i.test(squash(nameOf(again[n])))) {
-              try { again[n].click(); } catch (e) { /* checked next round */ }
-              break;
-            }
-          }
-        }
-        await sleep(400);
-      }
-      if (freshDialogs(doorBaseline).some(function (dlg) {
-            return panelWords.test(textOf(dlg));
-          })) {
-        notes.push("the add-attribute panel stayed open after Cancel");
-      }
-    }
     return { ok: true, removed: removed.length, values: removed.slice(0, 8),
-             notes: notes };
+             kept: [], notes: notes };
   }
   async function addValue(value) {
     value = squash(value);
     if (!value) return { ok: false, reason: "empty card choice" };
     ensureScope();
-    if (hasValue(value)) return { ok: true, skipped: true };
+    if (hasValue(value)) {
+      //  …unless it is only the typeahead's echo of an earlier try:
+      //  empty the box - which closes the suggestion - and believe the
+      //  skip only if the name stays (report-22).
+      var held = valueBox();
+      if (held) {
+        if (squash(held.value)) setNativeValue(held, "");
+        blur(held);
+        await sleep(100);
+      }
+      if (hasValue(value)) return { ok: true, skipped: true };
+    }
     var box = await ensureValueBox();
     if (!box) return { ok: false, reason: "no value box in the variations editor" };
     setNativeValue(box, value);
     pressEnter(box);
+    //  The page's typeahead echoes the card's name as a suggestion the
+    //  moment it is typed - words on the page committed nowhere, and
+    //  what fooled every check through report-22 ("forty entered" that
+    //  no save ever contained). An empty box closes the suggestion;
+    //  chips stay. Only a name that survives that counts, and what the
+    //  box alone could not commit is pressed with the Add beside it -
+    //  the live editor's own rule: Enter does not commit here, the Add
+    //  does.
+    await sleep(150);
+    if (squash(box.value)) setNativeValue(box, "");
+    blur(box);
     var took = await waitFor(function () {
       return hasValue(value) ? true : null;
     }, 700);
     if (took) return { ok: true, strategy: "typed" };
+    setNativeValue(box, value);
     var confirm = await confirmNear(box);
     if (confirm) {
+      if (squash(box.value)) setNativeValue(box, "");
+      blur(box);
       took = await waitFor(function () { return hasValue(value) ? true : null; }, 700);
       if (took) return { ok: true, strategy: "button " + confirm };
     }
@@ -2532,13 +2576,26 @@ SCRIPT = r"""
   async function checkValue(value) {
     value = squash(value);
     ensureScope();
+    //  The same verification as addValue: the typeahead's echo is not
+    //  the value (report-22), so the box is emptied - which closes the
+    //  suggestion - before any match is believed, and what did not
+    //  commit gets the Add beside the box.
+    var box = valueBox();
+    if (box) {
+      await sleep(150);
+      if (squash(box.value)) setNativeValue(box, "");
+      blur(box);
+    }
     var took = await waitFor(function () {
       return hasValue(value) ? true : null;
     }, 800);
     if (took) return { ok: true, strategy: "typed" };
-    var box = valueBox();
+    box = valueBox();
+    if (box) setNativeValue(box, value);
     var confirm = box ? await confirmNear(box) : "";
     if (confirm) {
+      if (box && squash(box.value)) setNativeValue(box, "");
+      blur(box);
       took = await waitFor(function () { return hasValue(value) ? true : null; }, 700);
       if (took) return { ok: true, strategy: "button " + confirm };
     }
@@ -2599,7 +2656,7 @@ SCRIPT = r"""
     //  available" after saving - the refusal itself has to carry
     //  those words): the table's own words, its row count, and the
     //  rows dialog if it is still open on the page.
-    var out = { ok: true, text: "", rows: 0, dialogs: [] };
+    var out = { ok: true, text: "", rows: 0, dialogs: [], error: "" };
     try {
       var hs = headers();
       var table = hs.length && hs[0].closest ? hs[0].closest("table") : null;
@@ -2611,6 +2668,16 @@ SCRIPT = r"""
         var found = squash(document.body.textContent)
           .match(/no variations[^.;]{0,90}/i);
         if (found) out.text = squash(found[0]);
+      }
+      //  The page's own refusal when a save lands on a listing it will
+      //  not carry variations for (report-22: "the original listing did
+      //  not include them. To use variations, create a new listing.").
+      //  It is the sentence the whole run has to be read against, so it
+      //  travels in the diagnosis however the page shows it.
+      if (document.body) {
+        var refusal = squash(document.body.textContent)
+          .match(/variations are not available because[^]{0,200}/i);
+        if (refusal) out.error = squash(refusal[0]).slice(0, 220);
       }
       out.dialogs = dialogTexts();
     } catch (error) {
@@ -3185,6 +3252,9 @@ def _grid_note(seen, opened, rebuild):
     panel = squash(opened.get("panel")) if isinstance(opened, dict) else ""
     if panel:
         parts.append("panel: %s" % panel)
+    refusal = squash(seen.get("error")) if isinstance(seen, dict) else ""
+    if refusal:
+        parts.append("page says: %s" % refusal[:220])
     for label, answer in (("after Continue", opened), ("after Update", rebuild)):
         if isinstance(answer, dict) and "answered" in answer:
             said = squash(answer.get("answered"))
@@ -3418,17 +3488,26 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         #  anything new is typed: one click per value, each on a control
         #  whose words are exactly "Remove <value> option" inside this
         #  attribute's own panel, and never anything else on the page.
-        #  The attribute itself stays - the new cards go into it.
-        answer = ac("clearOptions", attribute, timeout=90.0) or {}
+        #  The attribute itself stays - the new cards go into it. One of
+        #  the template's values stays standing until the new cards are
+        #  in (report-22): a save with no values in it is what leaves a
+        #  listing eBay refuses variations on afterwards - "the original
+        #  listing did not include them. To use variations, create a new
+        #  listing."
+        answer = ac("clearOptions", attribute, {"keep": 1}, timeout=90.0) or {}
         if not answer.get("ok"):
             raise CDPError("the values already in %r could not be deleted "
                            "(%s). Delete them in the editor yourself, then run "
                            "Fill again - the card choices were not entered."
                            % (attribute, answer.get("reason") or "no control found"))
         cleared = int(answer.get("removed") or 0)
+        kept = [squash(item) for item in (answer.get("kept") or [])
+                if squash(item)]
         _step(report, "cleanup", True,
-              ("deleted %d value%s the template had"
-               % (cleared, "s" if cleared != 1 else ""))
+              (("deleted %d value%s the template had"
+                % (cleared, "s" if cleared != 1 else ""))
+               + (", kept %d until the new cards are in" % len(kept)
+                  if kept else ""))
               if cleared else "the attribute had no values to delete", say)
 
         def _enter(label):
@@ -3510,6 +3589,23 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         if not present:
             raise CDPError("no card choices were entered - check the variations "
                            "dialog on screen and run Fill again")
+
+        #  The template's last value goes now that the new cards are in -
+        #  exactly that one, nothing else (clearOptions' ``only``), so the
+        #  attribute carried values through every moment a save could land
+        #  (report-22) and holds only the forty when the next one does.
+        if kept:
+            say("Deleting the last of the template's values…")
+            trace.write("clearOptions only=%r" % (kept,))
+            last = ac("clearOptions", attribute, {"only": kept},
+                      timeout=60.0) or {}
+            if not last.get("ok"):
+                raise CDPError("the last of the template's values could not be "
+                               "deleted (%s). Delete it in the editor yourself, "
+                               "then run Fill again - the card choices were "
+                               "not entered."
+                               % (last.get("reason") or "no control found"))
+            trace.write("the template's last values are gone")
 
         #  A value that is actually on the page, not the first row of the
         #  template: report-15 waited on a card choice that had failed to
