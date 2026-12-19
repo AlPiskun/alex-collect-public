@@ -2932,8 +2932,70 @@ function assert(condition, what) {
   const picModeScan = ac.photoPanelScan();
   assert(picModeScan && /"files"/.test(picModeScan),
          "picMode scopes to the page: " + String(picModeScan).slice(0, 70));
+  vli.classList.add("select");
+  const sres = ac.selectVariation(vname);
+  assert(sres && sres.ok && sres.moved === true && sres.selector
+         && sres.pressed,
+         "the row holding the class reads as moved: "
+         + JSON.stringify(sres));
+  const stRes = ac.variationState(vname);
+  assert(stRes && stRes.ok && stRes.moved === true,
+         "the state read agrees: " + JSON.stringify(stRes));
+  vli.classList.remove("select");
+  const sres2 = ac.selectVariation(vname);
+  assert(sres2 && sres2.ok && sres2.moved === false && sres2.pressed,
+         "a press with no page handler cannot move the class: "
+         + JSON.stringify(sres2));
   ac.init(cfg);
   bigBox.remove();
+
+  //  3.89: the web path must pick the BUTTON, not the block around
+  //  it (report-35: the container's whole text matched first and the
+  //  click opened nothing).
+  const webWrap = document.createElement("div");
+  webWrap.textContent = "Photos Upload from computer Upload from web here";
+  const webReal = document.createElement("button");
+  webReal.type = "button";
+  webReal.textContent = "Upload from web";
+  webWrap.appendChild(webReal);
+  document.getElementById("editor").appendChild(webWrap);
+  const webSel2 = ac.uploadFromWeb();
+  assert(webSel2 && document.querySelector(webSel2) === webReal,
+         "the shortest match wins: " + JSON.stringify(webSel2));
+  webWrap.remove();
+
+  //  3.89: the freshest file input answers - spent ones are stale
+  //  (report-35: inputs 1, 2, 3 piled up and every hand fed row 1).
+  const fin1 = document.createElement("input");
+  fin1.type = "file";
+  fin1.style.display = "none";
+  const fin2 = document.createElement("input");
+  fin2.type = "file";
+  fin2.style.display = "none";
+  const finWrap = document.createElement("div");
+  finWrap.appendChild(fin1);
+  finWrap.appendChild(fin2);
+  document.body.appendChild(finWrap);
+  //  The fixture's grid rows carry visible file inputs; the fallback
+  //  only answers when every input is hidden (the uploader's way),
+  //  so hide them all for the moment, then put them back.
+  //  The editor carries role="dialog", so the dialog scan would answer
+  //  with its own file input; step aside for the moment, hide every
+  //  input (the uploader's way), and let the fallback be asked.
+  const editorEl = document.getElementById("editor");
+  const hadRole = editorEl.getAttribute("role");
+  editorEl.removeAttribute("role");
+  const allInputs = Array.from(document.querySelectorAll("input"));
+  allInputs.forEach(function (el) { el.style.display = "none"; });
+  const anySel = ac.anyFileInput();
+  allInputs.forEach(function (el) { el.style.display = ""; });
+  if (hadRole !== null) editorEl.setAttribute("role", hadRole);
+  const hits = anySel ? Array.from(document.querySelectorAll(anySel)) : [];
+  assert(hits.length && hits[hits.length - 1] === fin2,
+         "the last input answers: " + JSON.stringify(anySel)
+         + " hits=" + hits.length
+         + " fin2mark=" + (fin2.getAttribute("data-ac-mark") || "-"));
+  finWrap.remove();
 
   //  The page keeps the combinations the template had until it is told to
   //  rebuild them from the values just entered (report-15): "Update

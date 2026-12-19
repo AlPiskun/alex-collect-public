@@ -1146,6 +1146,39 @@ class Session:
         self.conn.call("Input.dispatchKeyEvent",
                        dict(base, type="keyUp"), timeout=10.0)
 
+    def click_trusted(self, selector, context=None, timeout=15.0):
+        """A real mouse at the element's MAIN-frame viewport position.
+
+        The script runs in an embedded frame, so its own coordinates
+        are frame-relative while CDP's Input speaks the top viewport
+        (report-35: the row's own click did not select it - a real
+        mouse at the right point is the next thing to try).
+        getContentQuads answers in main-frame coordinates.
+        """
+        try:
+            obj = self.conn.evaluate_node(
+                "__ac.node(%s)" % json.dumps(selector), timeout=timeout,
+                context_id=(self.editor_context
+                            if context is None else int(context)))
+        except Exception:
+            return False
+        if not obj:
+            return False
+        try:
+            self.conn.call("DOM.scrollIntoViewIfNeeded", {"objectId": obj},
+                           timeout=10.0)
+            quads = self.conn.call("DOM.getContentQuads", {"objectId": obj},
+                                   timeout=10.0)
+            quad = ((quads or {}).get("quads") or [None])[0]
+            if not quad or len(quad) < 8:
+                return False
+            xs = [quad[i] for i in range(0, 8, 2)]
+            ys = [quad[i] for i in range(1, 8, 2)]
+            self.click_at(sum(xs) / 4.0, sum(ys) / 4.0)
+            return True
+        except Exception:
+            return False
+
     def wait_chooser(self, timeout=6.0):
         """The file chooser's target node, or ``None`` when none opened."""
         params = self.conn.wait_event("Page.fileChooserOpened", timeout=timeout)
@@ -3754,14 +3787,17 @@ SCRIPT = r"""
     if (!ensureScope()) return "";
     var pool = all("button, [role='button'], a, label, span, div",
                    scopeEl());
+    var best = null, bestLen = 1e9;
     for (var i = 0; i < pool.length; i++) {
       var n = squash(nameOf(pool[i])) || squash(textOf(pool[i]));
       if (!n || n.length > 60) continue;
-      if (/upload.{0,20}web|import from web|from the web/i.test(n)) {
-        return mark(pool[i]);
-      }
+      if (!/upload.{0,20}web|import from web|from the web/i.test(n)) continue;
+      //  The button, not the block that wraps it (report-35: the
+      //  container's whole "Drag and drop...Upload from web" text
+      //  matched first and the click opened nothing).
+      if (n.length < bestLen) { best = pool[i]; bestLen = n.length; }
     }
-    return "";
+    return best ? mark(best) : "";
   }
   function webImport(urls) {
     //  The Import from web dialog, filled by hand (report-33):
@@ -3864,6 +3900,78 @@ SCRIPT = r"""
     }
     return "";
   }
+  function selectVariation(wanted) {
+    //  The seller clicks each variation in turn before assigning
+    //  photos (report-35: all six landed on The Champs - the other
+    //  rows were never selected). Press the whole row the way a
+    //  mouse does - pointer and button events, not just click -
+    //  then read which row holds the select class now.
+    var ul = all("#msku-photos_variations")[0];
+    if (!ul) return { ok: false, reason: "no variation list" };
+    var key = squash(wanted).slice(0, 30);
+    var target = null, lis = all("li", ul);
+    for (var i = 0; i < lis.length; i++) {
+      if (squash(textOf(lis[i])).indexOf(key) !== -1) { target = lis[i]; break; }
+    }
+    if (!target) return { ok: false, reason: "no row for " + key };
+    var seq = ["pointerover", "mouseover", "pointerenter", "mouseenter",
+               "pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+    function burst(el) {
+      for (var j = 0; j < seq.length; j++) {
+        try {
+          el.dispatchEvent(new MouseEvent(seq[j], {
+            bubbles: /over|down|up|click/.test(seq[j]),
+            cancelable: true, view: window, button: 0, detail: 1
+          }));
+        } catch (e) { /* none */ }
+      }
+    }
+    function state() {
+      var rows = all("li", ul), sel = null;
+      for (var k = 0; k < rows.length; k++) {
+        if (/(^|\s)select(\s|$)/.test(String(rows[k].className || ""))) {
+          sel = rows[k];
+          break;
+        }
+      }
+      return sel;
+    }
+    //  One press at a time: a second burst on a child would bubble
+    //  up and toggle the row straight back off.
+    burst(target);
+    var sel = state();
+    if (sel !== target) {
+      var a = target.querySelector("a");
+      if (a) burst(a);
+      sel = state();
+    }
+    if (sel !== target) {
+      var arrow = target.querySelector(".arrow");
+      if (arrow) burst(arrow);
+      sel = state();
+    }
+    return { ok: true, selector: mark(target),
+             pressed: squash(textOf(target)).slice(0, 50),
+             selected: sel ? squash(textOf(sel)).slice(0, 50) : "",
+             moved: sel === target };
+  }
+  function variationState(wanted) {
+    //  Read-only: which row holds the select class now (report-35).
+    var ul = all("#msku-photos_variations")[0];
+    if (!ul) return { ok: false };
+    var key = squash(wanted).slice(0, 30);
+    var target = null, sel = null, lis = all("li", ul);
+    for (var i = 0; i < lis.length; i++) {
+      var t = squash(textOf(lis[i]));
+      if (!target && t.indexOf(key) !== -1) target = lis[i];
+      if (/(^|\s)select(\s|$)/.test(String(lis[i].className || ""))) {
+        sel = lis[i];
+      }
+    }
+    return { ok: true,
+             selected: sel ? squash(textOf(sel)).slice(0, 50) : "",
+             moved: !!target && sel === target };
+  }
   function photoSectionEvidence() {
     //  The section's own markup, once per run, into the trace
     //  (report-29: the dropdown was on Cards and the rows still were
@@ -3927,8 +4035,10 @@ SCRIPT = r"""
       if (visible(allInputs[i])) return mark(allInputs[i]);
     }
     //  The uploader frame hides its input until it is asked (report-34):
-    //  a hidden input still answers DOM.setFileInputFiles.
-    if (allInputs.length) return mark(allInputs[0]);
+    //  a hidden input still answers DOM.setFileInputFiles. The LAST one
+    //  is the freshest - each upload leaves its spent input behind
+    //  (report-35: files 1, 2, 3 as the run went on).
+    if (allInputs.length) return mark(allInputs[allInputs.length - 1]);
     return "";
   }
   function clickSelector(selector) {
@@ -4064,6 +4174,8 @@ SCRIPT = r"""
     webImport: webImport,
     picScan: picScan,
     variationPhotos: variationPhotos,
+    selectVariation: selectVariation,
+    variationState: variationState,
     clickSelector: clickSelector,
     commit: commit,
     snapshot: snapshot,
@@ -5092,6 +5204,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                         #  input is a direct hand, its Upload control a
                         #  chooser click.
                         handle = {}
+                        row_selected = True
                         try:
                             handle = ac("photoHandleFor", label,
                                         timeout=15.0) or {}
@@ -5121,23 +5234,65 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                         attached = False
                                 else:
                                     if handle.get("primary"):
-                                        #  The variation's own row: its
-                                        #  name is cut at fifty in the
-                                        #  list, and pressing it selects
-                                        #  the row the uploader frame
-                                        #  serves - the click the seller
-                                        #  describes. The page's own
-                                        #  handler answers a plain click;
-                                        #  no chooser lives here.
+                                        #  The seller clicks each
+                                        #  variation in turn before
+                                        #  assigning photos (report-35:
+                                        #  all six landed on The Champs
+                                        #  - the other rows were never
+                                        #  selected). Press the row the
+                                        #  way a mouse does, read which
+                                        #  row holds the select class,
+                                        #  and if it did not move, a
+                                        #  real mouse at the row's
+                                        #  main-frame position tries
+                                        #  once.
+                                        row_selected = False
                                         try:
-                                            ac("clickSelector", hsel,
-                                               timeout=15.0)
-                                            trace.write(
-                                                "variation row pressed")
+                                            sres = ac("selectVariation",
+                                                      label,
+                                                      timeout=15.0)
                                         except Exception:
+                                            sres = {}
+                                        if isinstance(sres, dict):
                                             trace.write(
-                                                "variation row: nothing "
-                                                "to press")
+                                                "row select: selected=%s "
+                                                "moved=%s" % (
+                                                    squash(sres.get(
+                                                        "selected"))[:60],
+                                                    sres.get("moved")))
+                                            row_selected = bool(
+                                                sres.get("moved"))
+                                            if (not row_selected
+                                                    and sres.get("selector")):
+                                                try:
+                                                    if session.click_trusted(
+                                                            sres["selector"]):
+                                                        trace.write(
+                                                            "trusted click "
+                                                            "on the row")
+                                                except Exception:
+                                                    pass
+                                                try:
+                                                    st = ac(
+                                                        "variationState",
+                                                        label,
+                                                        timeout=10.0)
+                                                except Exception:
+                                                    st = {}
+                                                if isinstance(st, dict):
+                                                    trace.write(
+                                                        "row state: "
+                                                        "selected=%s "
+                                                        "moved=%s" % (
+                                                            squash(st.get(
+                                                                "selected"))[:60],
+                                                            st.get("moved")))
+                                                    row_selected = bool(
+                                                        st.get("moved"))
+                                        if not row_selected:
+                                            trace.write(
+                                                "row not selected - "
+                                                "holding photos back")
                                     else:
                                         attached = _chooser_attach(
                                             hsel, "value")
@@ -5244,10 +5399,12 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                             "web import ran but the "
                                             "cell still shows the "
                                             "default")
-                    if not attached:
+                    if not attached and row_selected:
                         #  The uploader frame (report-34): the section
                         #  builds an lstng/picupload iframe - the
                         #  dropzone and both upload paths live there.
+                        #  Only with the row SELECTED (report-35: all
+                        #  six photos landed on The Champs).
                         urls = [u for i, u in wanted if i == index]
                         attached = _pic_upload(label, paths, urls)
                     if not attached:
