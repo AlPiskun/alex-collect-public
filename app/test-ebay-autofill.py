@@ -970,6 +970,29 @@ class FakeFillTests(unittest.TestCase):
         self.assertNotIn("addValue", names)
         self.assertNotIn("toGrid", names)
 
+    def test_a_refusal_at_the_door_stops_before_anything_is_typed(self):
+        #  report-24: eBay's answer lands on either document, seconds
+        #  after the save, and is gone before any diagnosis looks -
+        #  caught at the seam right after the door, the run stops with
+        #  the sentence instead of typing forty values into a listing
+        #  that will not take them.
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "ensureAttribute": {"ok": True,
+                                         "strategy": "already an attribute"},
+                     "clearOptions": {"ok": True, "removed": 43,
+                                      "kept": ["Old Last"]},
+                     "pageRefusal": "Variations are not available because "
+                                    "the original listing did not include "
+                                    "them. To use variations, create a new "
+                                    "listing."}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("the page said", report["error"])
+        self.assertIn("original listing did not include them",
+                      report["error"])
+        names = [name for name, *_rest in session.calls]
+        self.assertNotIn("addValue", names)
+
     def test_the_attribute_is_kept_even_when_no_card_choices_went_in(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
                      "ensureAttribute": {"ok": True},
@@ -1060,14 +1083,10 @@ class FakeFillTests(unittest.TestCase):
         responses = {"ready": {"ready": True}, "inVariations": True,
                      "ensureAttribute": {"ok": True},
                      "addValue": {"ok": True},
-                     "toGrid": {"ok": True, "strategy": "clicked Continue",
-                                "pageSaid": "Variations are not available "
-                                            "because the original listing "
-                                            "did not include them."},
+                     "toGrid": {"ok": True, "strategy": "clicked Continue"},
                      "gridReady": False,
                      "updateVariations": {"ok": True,
-                                          "clicked": "Update variations",
-                                          "pageSaid": ""},
+                                          "clicked": "Update variations"},
                      "gridDiagnosis": {"ok": True,
                                        "text": "no variations were available",
                                        "rows": 0, "dialog": "",
@@ -1081,9 +1100,10 @@ class FakeFillTests(unittest.TestCase):
         self.assertIn("no variations were available", report["error"])
         self.assertIn("original listing did not include them",
                       report["error"])
-        #  the sentence is caught at the save that was refused, not
-        #  only at diagnosis time when the toast is already gone
-        self.assertIn("the page said", report["error"])
+        #  the diagnosis-time scan still carries the words when no
+        #  earlier seam caught them (the save-time path has its own
+        #  test: a refusal at the door stops before anything is typed)
+        self.assertIn("page says", report["error"])
         self.assertTrue(any(name == "gridDiagnosis"
                             for name, *_rest in session.calls))
         text = (folder / af.LOG_FILE).read_text(encoding="utf-8")
@@ -2053,6 +2073,46 @@ function assert(condition, what) {
          "the new card's control is untouched by the cleanup");
   keepPanel.remove();
 
+  //  report-24: the seller's own first step comes before any door -
+  //  the section's Edit opens the values in place, so the run never
+  //  types the attribute's own name into "Add your own attribute"
+  //  and saves it (a press that can leave the listing's attribute
+  //  half-attached: forty values listed, zero rows).
+  const editPanel = document.createElement("div");
+  editPanel.id = "editPanel";
+  const editKeeper = document.createElement("button");
+  editKeeper.setAttribute("aria-label", "Create your own - Edited");
+  editKeeper.textContent = "+ Create your own - Edited";
+  editPanel.appendChild(editKeeper);
+  const editList = document.createElement("div");
+  editList.hidden = true;
+  for (const value of ["Shown One", "Shown Two"]) {
+    const del = document.createElement("button");
+    del.className = "optDel";
+    del.setAttribute("aria-label", "Remove " + value + " option");
+    del.textContent = "x";
+    del.addEventListener("click", function () { del.remove(); });
+    editList.appendChild(del);
+  }
+  editPanel.appendChild(editList);
+  editor.appendChild(editPanel);
+  const editOpener = document.createElement("button");
+  editOpener.id = "msku-edit-variation-button";
+  editOpener.textContent = "Edit";
+  editOpener.addEventListener("click", function () { editList.hidden = false; });
+  editor.appendChild(editOpener);
+  const addsBefore = dom.window.__addPressed || 0;
+  result = await ac.clearOptions("Edited");
+  assert(result.ok && result.removed === 2,
+         "the Edit revealed the controls: " + JSON.stringify(result));
+  assert((dom.window.__addPressed || 0) === addsBefore,
+         "the Add door was not needed once Edit opened the section");
+  assert(result.notes.join(" ")
+             .indexOf("delete controls appeared after Edit") !== -1,
+         "the Edit is in the log: " + JSON.stringify(result.notes));
+  editPanel.remove();
+  editOpener.remove();
+
   //  ...and when the opener alone is not enough, the sequence the
   //  live page answered to next: the name typed into the box and Save
   //  pressed (the presses runs 13:33/14:02 made).
@@ -2676,6 +2736,9 @@ function assert(condition, what) {
   //  time when it is already gone.
   result = await ac.pageRefusal();
   assert(result === "", "a clean page refuses nothing: " + JSON.stringify(result));
+  result = await ac.pageRefusal(true);
+  assert(result === "", "one quick look on a clean page says nothing: " +
+         JSON.stringify(result));
   const toast = document.createElement("div");
   toast.id = "acToast";
   toast.textContent = "Variations are not available because the " +
@@ -2685,6 +2748,9 @@ function assert(condition, what) {
   result = await ac.pageRefusal();
   assert(/original listing did not include them/i.test(result),
          "the toast is caught while it is up: " + JSON.stringify(result));
+  result = await ac.pageRefusal(true);
+  assert(/original listing did not include them/i.test(result),
+         "one quick look catches it too: " + JSON.stringify(result));
   toast.remove();
 
   //  …and the evidence names the echo for what it is: a suggestion
