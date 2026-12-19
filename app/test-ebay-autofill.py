@@ -2703,15 +2703,43 @@ function assert(condition, what) {
   source = ac.setPhotoSource("Use default photos");
   assert(source.ok && photoSelect.value === "Use default photos",
          "and back to the default: " + JSON.stringify(source));
+  //  Already on it - the option rows appear on a change, so the
+  //  section is bounced through the other choice to rebuild them
+  //  (report-29: "already on Cards", cells still bare images).
+  source = ac.setPhotoSource("Use default photos");
+  assert(source.ok && /wake/.test(source.strategy || "") &&
+         photoSelect.value === "Use default photos",
+         "already on it, the section reselects to wake the rows: " +
+         JSON.stringify(source));
+  //  The section's own markup goes into the trace once per run.
+  const sectionHtml = ac.photoSectionEvidence();
+  assert(/select|photoAttr/i.test(sectionHtml),
+         "the section's markup is captured: " + sectionHtml.slice(0, 60));
   photoSection.remove();
 
-  //  The option's own row, once the section is on the attribute,
-  //  carries a file input - a direct hand, no chooser involved.
-  const near = ac.photoInputNear("Card One");
-  assert(/^\[data-ac-mark=/.test(near),
-         "the option row's file input is found: " + near);
-  assert(ac.photoInputNear("No Such Option On This Page 1967") === "",
-         "no phantom input for a value that is not there");
+  //  The section's option row, not the grid: its file input is a
+  //  direct hand and its Upload control is a chooser click - the
+  //  smallest container holding the value decides (report-29).
+  const handle = ac.photoHandleFor("Card One");
+  assert(handle && handle.ok === true && handle.kind === "input",
+         "the row's file input is a direct hand: " + JSON.stringify(handle));
+  const optRow = document.createElement("div");
+  optRow.textContent = "Card Two (0/12 photos) ";
+  const optUpload = document.createElement("button");
+  optUpload.type = "button";
+  optUpload.textContent = "Upload from computer";
+  optRow.appendChild(optUpload);
+  document.getElementById("editor").appendChild(optRow);
+  const optHandle = ac.photoHandleFor("Card Two");
+  assert(optHandle && optHandle.ok && optHandle.kind === "button" &&
+         document.querySelector(optHandle.selector) === optUpload,
+         "the option row's Upload is the handle: " +
+         JSON.stringify(optHandle));
+  optRow.remove();
+  const noHandle = ac.photoHandleFor("No Such Option On This Page 1967");
+  assert(noHandle && noHandle.ok === false,
+         "no handle for a value that is not there: " +
+         JSON.stringify(noHandle));
 
   //  The page keeps the combinations the template had until it is told to
   //  rebuild them from the values just entered (report-15): "Update

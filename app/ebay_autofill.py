@@ -3386,6 +3386,24 @@ SCRIPT = r"""
       if (!marker || !hit) continue;
       var to = squash(hit.value || textOf(hit));
       if (squash(sels[i].value) === to) {
+        //  Already on it - but the option rows this section owes may
+        //  never have been built; they appear on a change (report-29:
+        //  "already on Cards", cells still bare <img>). Bounce
+        //  through the other choice so the section rebuilds them.
+        var other = null;
+        for (var k = 0; k < os.length; k++) {
+          if (squash(os[k].value || textOf(os[k])) !== to) {
+            other = os[k];
+            break;
+          }
+        }
+        if (other) {
+          setNativeValue(sels[i], squash(other.value || textOf(other)));
+          setNativeValue(sels[i], to);
+          return { ok: true,
+                   strategy: "reselected " + want + " to wake the rows",
+                   options: texts };
+        }
         return { ok: true, strategy: "already on " + want, options: texts };
       }
       setNativeValue(sels[i], to);
@@ -3424,22 +3442,102 @@ SCRIPT = r"""
                      JSON.stringify(inventory).slice(0, 240) +
                      "; photo controls: " + JSON.stringify(names).slice(0, 200) };
   }
-  function photoInputNear(wanted) {
-    //  Once the section is on the attribute, each option carries its
-    //  own row and file input (often hidden behind its Upload button)
-    //  - a direct hand, no chooser needed (report-28).
+  function photoHandleFor(wanted) {
+    //  The section's own option row (report-29: the dropdown was
+    //  already on Cards, yet the grid cells stayed bare <img> - the
+    //  rows this section owes live apart from the grid). The smallest
+    //  container holding the value: its file input is a direct hand,
+    //  its Upload control is a chooser click. A wordless icon button
+    //  counts only outside a grid-ish container - never next to the
+    //  row's delete or Edit quantity.
     wanted = squash(wanted);
-    if (!wanted) return "";
-    var pool = all("tr, [role='row'], li, dd", scopeEl());
-    var best = null, bestLen = Infinity;
+    if (!wanted || !ensureScope()) return { ok: false, reason: "no editor" };
+    var pool = all("div, li, tr, dd, section, p", scopeEl());
+    var cands = [];
     for (var i = 0; i < pool.length; i++) {
       var t = squash(textOf(pool[i]));
-      if (t.indexOf(wanted) === -1) continue;
-      var inputs = all('input[type="file"]', pool[i]);
-      if (!inputs.length) continue;
-      if (t.length < bestLen) { best = inputs[0]; bestLen = t.length; }
+      if (!t || t.length > 600 || t.indexOf(wanted) === -1) continue;
+      cands.push({ el: pool[i], len: t.length });
     }
-    return best ? mark(best) : "";
+    var named = /(upload|add|browse|choose|select|file|photo|picture|image)/i;
+    var prepared = [];
+    for (i = 0; i < cands.length; i++) {
+      var bx = cands[i].el;
+      var cs = all("button, [role='button'], a, label", bx);
+      var gridish = false;
+      for (var c = 0; c < cs.length; c++) {
+        var nm = squash(nameOf(cs[c]));
+        if (/^Remove .+ option$/i.test(nm) || /Edit quantity/i.test(nm)) {
+          gridish = true;
+        }
+      }
+      prepared.push({ el: bx, len: cands[i].len, gridish: gridish,
+                      ctrls: cs });
+    }
+    //  The section's own rows before the grid's (a grid row's text
+    //  is short - its cells are inputs - so size alone would let a
+    //  bare grid row win over the option row we are after).
+    prepared.sort(function (a, b) {
+      if (a.gridish !== b.gridish) return a.gridish ? 1 : -1;
+      return a.len - b.len;
+    });
+    for (i = 0; i < prepared.length; i++) {
+      var box = prepared[i].el;
+      var inputs = all('input[type="file"]', box);
+      if (inputs.length) {
+        return { ok: true, kind: "input", selector: mark(inputs[0]) };
+      }
+      var ctrls = prepared[i].ctrls;
+      for (c = 0; c < ctrls.length; c++) {
+        if (named.test(squash(nameOf(ctrls[c])))) {
+          return { ok: true, kind: "button", selector: mark(ctrls[c]) };
+        }
+      }
+      if (!prepared[i].gridish) {
+        for (c = 0; c < ctrls.length; c++) {
+          if (!squash(nameOf(ctrls[c]))) {
+            return { ok: true, kind: "button", selector: mark(ctrls[c]) };
+          }
+        }
+      }
+    }
+    return { ok: false,
+             reason: "no handle within reach of " + wanted.slice(0, 40) };
+  }
+  function photoSectionEvidence() {
+    //  The section's own markup, once per run, into the trace
+    //  (report-29: the dropdown was on Cards and the rows still were
+    //  not there - the next report has to SEE them).
+    if (!ensureScope()) return "";
+    var sels = all("select", scopeEl());
+    for (var i = 0; i < sels.length; i++) {
+      var os = all("option", sels[i]), marker = false;
+      for (var j = 0; j < os.length; j++) {
+        if (/^use default photos$/i.test(squash(textOf(os[j])))) marker = true;
+      }
+      if (!marker) continue;
+      //  The section's own markup: the heading above it, the
+      //  dropdown, and whatever rows sit beside it - never an
+      //  ancestor that would swallow the whole editor.
+      var parts = [];
+      var prev = sels[i].previousElementSibling;
+      if (prev) {
+        try { parts.push(prev.outerHTML || ""); } catch (e) { /* none */ }
+      }
+      try { parts.push(sels[i].outerHTML || ""); } catch (e) { /* none */ }
+      var size = parts.join(" ").length;
+      var sib = sels[i].nextElementSibling;
+      while (sib && size < 1200) {
+        var h = "";
+        try { h = sib.outerHTML || ""; } catch (e) { h = ""; }
+        if (!h) break;
+        parts.push(h);
+        size += h.length;
+        sib = sib.nextElementSibling;
+      }
+      return squash(parts.join(" ")).slice(0, 1200);
+    }
+    return "";
   }
   function anyFileInput() {
     var dialogs = all('[role="dialog"], .modal, [class*="modal"]');
@@ -3570,7 +3668,8 @@ SCRIPT = r"""
     uploadButton: uploadButton,
     photoEvidence: photoEvidence,
     setPhotoSource: setPhotoSource,
-    photoInputNear: photoInputNear,
+    photoHandleFor: photoHandleFor,
+    photoSectionEvidence: photoSectionEvidence,
     clickSelector: clickSelector,
     commit: commit,
     snapshot: snapshot,
@@ -4337,6 +4436,12 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     trace.write("photo section on %s (%s)"
                                 % (attribute,
                                    squash(pick.get("strategy") or "")))
+                    try:
+                        sec = ac("photoSectionEvidence", timeout=10.0)
+                    except Exception:
+                        sec = ""
+                    if isinstance(sec, str) and sec:
+                        trace.write("photo section html: %s" % sec)
                     sleep(0.8)
                 else:
                     trace.write("photo section: %s" % squash(
@@ -4347,41 +4452,76 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     label = squash(rows[index].get("label"))
                     say("Photos for %s" % label)
                     attached = False
+                    def _chooser_attach(sel, how):
+                        #  Click a control with the chooser window open
+                        #  and hand it the files when it raises one
+                        #  (report-27's machinery, shared by every
+                        #  control that opens a picker).
+                        trace.write("answer the file chooser for %s (%s)"
+                                    % (label, how))
+                        session.chooser(True)
+                        try:
+                            ac("clickSelector", sel, timeout=20.0)
+                            node = session.wait_chooser(timeout=6.0)
+                            trace.write("\u2190 chooser %s" % (
+                                "a file input" if node is not None
+                                else "no dialog"))
+                            if node is not None:
+                                session.set_files(backend_node=node,
+                                                  files=paths)
+                                return True
+                            s2 = ac("anyFileInput", timeout=15.0)
+                            if isinstance(s2, str) and s2:
+                                session.set_files(selector=s2, files=paths)
+                                return True
+                            return False
+                        except Exception:
+                            return False
+                        finally:
+                            session.chooser(False)
                     try:
                         selector = ac("fileInput", label, timeout=20.0)
                         if selector:
-                            handle = session.node_id(selector)
-                            if handle:
-                                session.set_files(files=paths, object_id=handle)
-                                trace.write("photos handed to the file input: %s"
-                                            % _brief(paths))
+                            hand = session.node_id(selector)
+                            if hand:
+                                session.set_files(files=paths,
+                                                  object_id=hand)
+                                trace.write("photos handed to the file "
+                                            "input: %s" % _brief(paths))
                                 attached = True
                     except Exception:
                         attached = False
                     if not attached:
-                        #  The option's own row, once the section is on
-                        #  the attribute: its file input takes the hand
-                        #  directly, no chooser involved.
+                        #  The section's own option row (report-29: the
+                        #  dropdown was already on the attribute and the
+                        #  grid cells stayed bare images): its file
+                        #  input is a direct hand, its Upload control a
+                        #  chooser click.
+                        handle = {}
                         try:
-                            near = ac("photoInputNear", label, timeout=15.0)
+                            handle = ac("photoHandleFor", label,
+                                        timeout=15.0) or {}
                         except Exception:
-                            near = ""
-                        if isinstance(near, str) and near:
-                            try:
-                                handle = session.node_id(near)
-                                if handle:
-                                    session.set_files(files=paths,
-                                                      object_id=handle)
-                                    trace.write("photos handed to the "
-                                                "option's own input")
-                                    attached = True
-                            except Exception:
-                                attached = False
+                            handle = {}
+                        if isinstance(handle, dict) and handle.get("ok"):
+                            hsel = handle.get("selector")
+                            if isinstance(hsel, str) and hsel:
+                                if squash(handle.get("kind")) == "input":
+                                    try:
+                                        hand = session.node_id(hsel)
+                                        if hand:
+                                            session.set_files(files=paths,
+                                                              object_id=hand)
+                                            trace.write("photos handed to "
+                                                        "the option's own "
+                                                        "input")
+                                            attached = True
+                                    except Exception:
+                                        attached = False
+                                else:
+                                    attached = _chooser_attach(hsel, "value")
                     if not attached:
-                        #  Two ways in, in the order a person would try
-                        #  them (report-27: 0 of 80 - the row's control
-                        #  was a bare cell and no chooser ever opened):
-                        #  the row's own photo control first, then the
+                        #  Then the row's own photo control, and the
                         #  toolbar's "Upload from computer" if the row's
                         #  click opened the photos panel without one.
                         for attempt in ("row", "upload"):
@@ -4395,27 +4535,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                 button = ""
                             if not isinstance(button, str) or not button:
                                 continue
-                            trace.write("answer the file chooser for %s (%s)"
-                                        % (label, attempt))
-                            session.chooser(True)
-                            try:
-                                ac("clickSelector", button, timeout=20.0)
-                                node = session.wait_chooser(timeout=6.0)
-                                trace.write("← chooser %s"
-                                            % ("a file input" if node is not None
-                                               else "no dialog"))
-                                if node is not None:
-                                    session.set_files(backend_node=node, files=paths)
-                                    attached = True
-                                else:
-                                    selector = ac("anyFileInput", timeout=15.0)
-                                    if isinstance(selector, str) and selector:
-                                        session.set_files(selector=selector, files=paths)
-                                        attached = True
-                            except Exception:
-                                attached = False
-                            finally:
-                                session.chooser(False)
+                            attached = _chooser_attach(button, attempt)
                     if not attached:
                         #  What the photo cell actually holds - the
                         #  control itself, for the next report.
