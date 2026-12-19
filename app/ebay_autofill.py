@@ -3231,23 +3231,40 @@ SCRIPT = r"""
     }
     return null;
   }
+  function keptValue(field, wanted, actual) {
+    actual = squash(actual);
+    if (actual === wanted) return true;
+    //  The price field rewrites what it is given (report-27: every
+    //  whole-number price came back "did not keep the value" - 35
+    //  reads as 35.00 after the blur - while every two-decimal price
+    //  passed). The money is the same; the string is not.
+    if (field === "price") {
+      var a = parseFloat(actual), w = parseFloat(wanted);
+      if (!isNaN(a) && !isNaN(w)) return Math.abs(a - w) < 0.005;
+    }
+    return false;
+  }
   async function setCell(wanted, field, value) {
     wanted = squash(wanted);
     value = squash(value);
+    //  eBay's SKU ceiling is eighty characters (report-27: one card's
+    //  grade notes rode along to 262 and the listing would not take
+    //  it). Cap the input here, where every caller funnels through.
+    if (field === "sku" && value.length > 80) value = value.slice(0, 80);
     var row = rowFor(wanted);
     if (!row) return { ok: false, reason: "no row for " + wanted.slice(0, 40) };
     var input = fieldInput(row, field);
     if (input) {
-      if (squash(input.value) === value) return { ok: true, strategy: "already filled" };
+      if (keptValue(field, value, input.value)) return { ok: true, strategy: "already filled" };
       setNativeValue(input, value);
       blur(input);
       await sleep(70);
-      if (squash(input.value) === value) return { ok: true, strategy: "typed into the field" };
+      if (keptValue(field, value, input.value)) return { ok: true, strategy: "typed into the field" };
       return { ok: false, reason: "the " + field + " field did not keep the value" };
     }
     var cell = cellFor(row, field);
     if (!cell) return { ok: false, reason: "no " + field + " cell on the row" };
-    if (value && textOf(cell) === value) return { ok: true, strategy: "already filled" };
+    if (value && keptValue(field, value, textOf(cell))) return { ok: true, strategy: "already filled" };
     var attempts = [cell];
     var control = all("button, [role='button'], a", cell)[0];
     if (control) {
@@ -3266,12 +3283,12 @@ SCRIPT = r"""
     pressEnter(opened);
     await sleep(90);
     var after = cellFor(row, field);
-    if (after && textOf(after) === value) return { ok: true, strategy: "typed into the cell" };
+    if (after && keptValue(field, value, textOf(after))) return { ok: true, strategy: "typed into the cell" };
     blur(opened);
     await sleep(120);
     after = cellFor(row, field);
-    if (after && textOf(after) === value) return { ok: true, strategy: "typed into the cell" };
-    if (squash(opened.value) === value) return { ok: true, strategy: "typed, still in the edit box" };
+    if (after && keptValue(field, value, textOf(after))) return { ok: true, strategy: "typed into the cell" };
+    if (keptValue(field, value, opened.value)) return { ok: true, strategy: "typed, still in the edit box" };
     return { ok: false, reason: "the " + field + " cell did not take the value" };
   }
   function mark(el) {
@@ -3299,8 +3316,48 @@ SCRIPT = r"""
       if (/photo|picture|image/i.test(textOf(hs[i]))) { index = i; break; }
     }
     var cells = all("td, [role='cell'], [role='gridcell']", row);
-    if (index >= 0 && index < cells.length) return mark(cells[index]);
+    var cell = (index >= 0 && index < cells.length) ? cells[index] : null;
+    //  The live photo cell's control carries no words (report-27: the
+    //  old fallback marked the cell itself, clicked a bare <td>, and
+    //  no chooser ever opened - 0 of 80 attached). Any button inside
+    //  the cell is the try before the cell itself.
+    if (cell) {
+      var inner = all("button, [role='button'], a, label", cell);
+      if (inner.length) return mark(inner[0]);
+      return mark(cell);
+    }
     return "";
+  }
+  function uploadButton() {
+    //  The page's own words for it (report-27's photo page: "Upload
+    //  from computer or web"), on the toolbar - never a row's own
+    //  control, which has its own attempt. Reachable when the row's
+    //  click opened the photos panel but raised no chooser.
+    if (!ensureScope()) return "";
+    var pool = all("button, [role='button'], a, label", scopeEl());
+    for (var i = 0; i < pool.length; i++) {
+      var el = pool[i];
+      if (!enabled(el)) continue;
+      if (el.closest && el.closest("tr, [role='row']")) continue;
+      if (!/(upload|add photos?|variation photos?)/i.test(squash(nameOf(el)))) continue;
+      return mark(el);
+    }
+    return "";
+  }
+  function photoEvidence(wanted) {
+    //  What the photo cell actually holds, into the trace when nothing
+    //  attached (report-27: 0 of 80 with no way to see the control).
+    var row = rowFor(wanted);
+    if (!row) return "";
+    var hs = headers(), index = -1;
+    for (var i = 0; i < hs.length; i++) {
+      if (/photo|picture|image/i.test(textOf(hs[i]))) { index = i; break; }
+    }
+    var cells = all("td, [role='cell'], [role='gridcell']", row);
+    var el = (index >= 0 && index < cells.length) ? cells[index] : row;
+    var html = "";
+    try { html = el.outerHTML || ""; } catch (e) { html = ""; }
+    return squash(html).slice(0, 400);
   }
   function anyFileInput() {
     var dialogs = all('[role="dialog"], .modal, [class*="modal"]');
@@ -3428,6 +3485,8 @@ SCRIPT = r"""
     fileInput: fileInput,
     photoButton: photoButton,
     anyFileInput: anyFileInput,
+    uploadButton: uploadButton,
+    photoEvidence: photoEvidence,
     clickSelector: clickSelector,
     commit: commit,
     snapshot: snapshot,
@@ -4195,12 +4254,25 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     except Exception:
                         attached = False
                     if not attached:
-                        try:
-                            button = ac("photoButton", label, timeout=20.0)
-                        except Exception:
-                            button = ""
-                        if button:
-                            trace.write("answer the file chooser for %s" % label)
+                        #  Two ways in, in the order a person would try
+                        #  them (report-27: 0 of 80 - the row's control
+                        #  was a bare cell and no chooser ever opened):
+                        #  the row's own photo control first, then the
+                        #  toolbar's "Upload from computer" if the row's
+                        #  click opened the photos panel without one.
+                        for attempt in ("row", "upload"):
+                            if attached:
+                                break
+                            try:
+                                which = ("photoButton" if attempt == "row"
+                                         else "uploadButton")
+                                button = ac(which, label, timeout=20.0)
+                            except Exception:
+                                button = ""
+                            if not isinstance(button, str) or not button:
+                                continue
+                            trace.write("answer the file chooser for %s (%s)"
+                                        % (label, attempt))
                             session.chooser(True)
                             try:
                                 ac("clickSelector", button, timeout=20.0)
@@ -4213,13 +4285,22 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                     attached = True
                                 else:
                                     selector = ac("anyFileInput", timeout=15.0)
-                                    if selector:
+                                    if isinstance(selector, str) and selector:
                                         session.set_files(selector=selector, files=paths)
                                         attached = True
                             except Exception:
                                 attached = False
                             finally:
                                 session.chooser(False)
+                    if not attached:
+                        #  What the photo cell actually holds - the
+                        #  control itself, for the next report.
+                        try:
+                            cell_html = ac("photoEvidence", label, timeout=10.0)
+                        except Exception:
+                            cell_html = ""
+                        if isinstance(cell_html, str) and cell_html:
+                            trace.write("photo cell: %s" % cell_html)
                     if attached:
                         report["counts"]["photos"] += len(paths)
                         trace.write("photos attached for %s: %d"
