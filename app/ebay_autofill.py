@@ -3636,9 +3636,17 @@ SCRIPT = r"""
     },
     ready: function () {
       var body = document.body;
-      return { ready: !!(body && body.querySelectorAll &&
+      var url = String(root.location && root.location.href || "");
+      //  eBay's bot check is a page of its own (report-30:
+      //  splashui/challenge answered ready - it has buttons - the
+      //  install died on it, and the run stopped at the first page).
+      //  Never the listing form, however many controls it carries.
+      var challenge = /splashui\/challenge|\/captcha|security-check/i.test(url);
+      return { ready: !challenge &&
+                      !!(body && body.querySelectorAll &&
                          body.querySelectorAll("button, input, select, a").length > 0),
-               url: String(root.location && root.location.href || "") };
+               challenge: challenge,
+               url: url };
     },
     openVariations: openVariations,
     inVariations: inVariations,
@@ -3908,7 +3916,24 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             session.ensure_script()
         except Exception as exc:
             trace.write("✗ install: %s" % squash(exc))
-            raise
+            #  A navigation between the load and this install takes
+            #  ``__ac`` with it (report-30: the challenge page moved
+            #  under the installer). One breath, one more try, then
+            #  say what a person can do about it.
+            sleep(1.5)
+            try:
+                session.ensure_script()
+                trace.write("→ install the page script (after the page moved)")
+                return
+            except Exception as exc2:
+                trace.write("✗ install: %s" % squash(exc2))
+                if "__ac" in squash(exc2):
+                    raise CDPError(
+                        "the page moved while the script was being installed "
+                        "(%s). If eBay is showing a verification page, "
+                        "complete it in the open window and run Fill again"
+                        % squash(exc2))
+                raise
 
     def _save_watch(where):
         """One pass over BOTH documents for eBay's refusal sentence.
@@ -3973,6 +3998,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
 
         ready = None
         last_problem, repeats = "", 0
+        challenged = False
         for attempt in range(READY_TRIES):
             #  The script is (re)installed every attempt: a page that is
             #  still loading replaces the context it was given, and the
@@ -3992,12 +4018,22 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                 #  its own words are what the report should carry.
                 if repeats >= 5:
                     break
+            if isinstance(ready, dict):
+                challenged = bool(ready.get("challenge"))
             if isinstance(ready, dict) and ready.get("ready"):
                 break
-            if attempt % 4 == 0:
+            if challenged and attempt % 4 == 0:
+                say("eBay is checking the browser - waiting for the "
+                    "listing form…")
+            elif attempt % 4 == 0:
                 say("Waiting for the eBay listing form to load…")
             sleep(READY_INTERVAL)
         if not (isinstance(ready, dict) and ready.get("ready")):
+            if challenged:
+                raise CDPError(
+                    "eBay is showing a verification page (splashui/challenge) "
+                    "instead of the listing form. Complete it in the open "
+                    "window, then run Fill again")
             raise CDPError("the eBay page did not finish loading - open the "
                            "template yourself and run Fill again"
                            + (": %s" % last_problem if last_problem else ""))
