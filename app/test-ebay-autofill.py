@@ -913,7 +913,8 @@ class FakeFillTests(unittest.TestCase):
                          [name for name, *_rest in session.calls])
         cleared = [(name, args) for name, args in session.calls
                    if name == "clearOptions"]
-        self.assertEqual(cleared, [("clearOptions", (af.ATTRIBUTE,))])
+        self.assertEqual(cleared, [("clearOptions",
+                                    (af.ATTRIBUTE, {"keep": 1}))])
         #  and before the values, before the grid
         names = [name for name, *_rest in session.calls]
         self.assertLess(names.index("clearOptions"), names.index("addValue"))
@@ -921,6 +922,35 @@ class FakeFillTests(unittest.TestCase):
         cleanup_step = [s for s in report["steps"] if s["name"] == "cleanup"]
         self.assertTrue(cleanup_step and cleanup_step[0]["ok"], report["steps"])
         self.assertIn("44", cleanup_step[0]["detail"])
+
+    def test_the_template_last_value_goes_after_the_new_cards(self):
+        #  report-22: a save with no values in it is what leaves a
+        #  listing eBay refuses variations on ("the original listing did
+        #  not include them. To use variations, create a new listing.") -
+        #  so one of the template's values stands until the forty are
+        #  in, and then exactly that one is deleted.
+        responses = {"ready": {"ready": True}, "inVariations": True,
+                     "ensureAttribute": {"ok": True,
+                                         "strategy": "already an attribute"},
+                     "clearOptions": {"ok": True, "removed": 43,
+                                      "kept": ["Old Last"]},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True}, "setCell": {"ok": True},
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, session, _folder = self.run_fill(responses, photos=False)
+        self.assertTrue(report["ok"], report)
+        cleared = [(name, args) for name, args in session.calls
+                   if name == "clearOptions"]
+        self.assertEqual(cleared, [
+            ("clearOptions", (af.ATTRIBUTE, {"keep": 1})),
+            ("clearOptions", (af.ATTRIBUTE, {"only": ["Old Last"]})),
+        ])
+        names = [name for name, *_rest in session.calls]
+        positions = [i for i, name in enumerate(names)
+                     if name == "clearOptions"]
+        self.assertEqual(len(positions), 2, names)
+        #  the last value goes only after the new cards are in
+        self.assertGreater(positions[1], names.index("addValue"), names)
 
     def test_a_template_that_cannot_be_cleared_stops_before_anything_is_typed(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
@@ -1036,10 +1066,17 @@ class FakeFillTests(unittest.TestCase):
                                           "clicked": "Update variations"},
                      "gridDiagnosis": {"ok": True,
                                        "text": "no variations were available",
-                                       "rows": 0, "dialog": ""}}
+                                       "rows": 0, "dialog": "",
+                                       "error": "Variations are not available "
+                                                "because the original listing "
+                                                "did not include them. To use "
+                                                "variations, create a new "
+                                                "listing."}}
         report, session, folder = self.run_fill(responses, photos=False)
         self.assertFalse(report["ok"])
         self.assertIn("no variations were available", report["error"])
+        self.assertIn("original listing did not include them",
+                      report["error"])
         self.assertTrue(any(name == "gridDiagnosis"
                             for name, *_rest in session.calls))
         text = (folder / af.LOG_FILE).read_text(encoding="utf-8")
@@ -1583,6 +1620,30 @@ FIXTURE = """<!doctype html>
   document.getElementById("valueAdd").addEventListener("click", function () {
     addFrom(document.getElementById("msku-custom-option-input"));
   });
+  //  The live editor's typeahead echoes whatever is typed as a
+  //  suggestion on the page - words committed nowhere. An empty box
+  //  closes it; a chip stays. The run's own check has to tell them
+  //  apart (report-22: forty "entered" values that no save contained).
+  function acEcho(event) {
+    var text = String(event.target.value || "").trim();
+    var old = document.getElementById("acEcho");
+    if (old) old.parentNode.removeChild(old);
+    if (!text) return;
+    var div = document.createElement("div");
+    div.id = "acEcho";
+    div.textContent = text;
+    document.getElementById("editor").appendChild(div);
+  }
+  function acEchoOff() {
+    var old = document.getElementById("acEcho");
+    if (old) old.parentNode.removeChild(old);
+  }
+  document.getElementById("valueBox").addEventListener("input", acEcho);
+  document.getElementById("valueBox").addEventListener("blur", acEchoOff);
+  document.getElementById("msku-custom-option-input")
+    .addEventListener("input", acEcho);
+  document.getElementById("msku-custom-option-input")
+    .addEventListener("blur", acEchoOff);
   //  The attribute row: the template's own attribute, and the form that
   //  creates a new one.
   document.getElementById("removeCards").addEventListener("click", function () {
@@ -1867,8 +1928,10 @@ function assert(condition, what) {
 
   //  The live page keeps its delete controls behind the panel's own
   //  opener: with none visible the run presses "+ Add" - the words
-  //  that showed all 44 on the live page - and closes what it opened
-  //  with that dialog's own Cancel once the values are gone.
+  //  that showed all 44 on the live page - and leaves what it opened
+  //  open: the new card choices are typed into that editor, and the
+  //  panel's own Cancel only ever hid it (report-21/22 - the boxes
+  //  every value went into read [not visible]).
   const hiddenPanel = document.createElement("div");
   hiddenPanel.id = "hiddenPanel";
   const hiddenKeeper = document.createElement("button");
@@ -1917,12 +1980,61 @@ function assert(condition, what) {
   assert(dom.window.__addPressed === 1, "'+ Add' was pressed exactly once");
   assert(dom.window.__hiddenGone.join(",") === "Gone One,Gone Two",
          "the page's own controls were pressed, in order");
-  assert(dom.window.__doorClosed === true,
-         "the panel was closed with its own Cancel");
+  assert(dom.window.__doorClosed !== true,
+         "the panel is left open for the new values - Cancel only hid " +
+         "the editor");
   assert(result.notes && result.notes.join(" ").indexOf("'Add'") !== -1,
          "the opener is in the log: " + JSON.stringify(result.notes));
+  assert(result.notes.join(" ")
+             .indexOf("left the value editor open for the new values") !== -1,
+         "the open editor is in the log: " + JSON.stringify(result.notes));
   hiddenPanel.remove();
   addOpener.remove();
+
+  //  report-22: a save with no values in it is what makes eBay refuse
+  //  variations on the listing ("the original listing did not include
+  //  them. To use variations, create a new listing."). One of the
+  //  template's values stays standing until the new cards are in, and
+  //  then exactly that one is deleted - never a new card's control.
+  const keepPanel = document.createElement("div");
+  keepPanel.id = "keepPanel";
+  const keepKeeper = document.createElement("button");
+  keepKeeper.setAttribute("aria-label", "Create your own - Kept");
+  keepKeeper.textContent = "+ Create your own - Kept";
+  keepPanel.appendChild(keepKeeper);
+  for (const value of ["Old One", "Old Two", "Old Three"]) {
+    const del = document.createElement("button");
+    del.className = "optDel";
+    del.setAttribute("aria-label", "Remove " + value + " option");
+    del.textContent = "x";
+    del.addEventListener("click", function () { del.remove(); });
+    keepPanel.appendChild(del);
+  }
+  editor.appendChild(keepPanel);
+  result = await ac.clearOptions("Kept", {keep: 1});
+  assert(result.ok && result.removed === 2,
+         "all but one of the template's values are deleted: " +
+         JSON.stringify(result));
+  assert(result.kept && result.kept.length === 1 &&
+             result.kept[0] === "Old Three",
+         "the value left standing is named: " + JSON.stringify(result.kept));
+  //  a new card lands while the old value still stands, with its own
+  //  control beside it in the same panel
+  const newDel = document.createElement("button");
+  newDel.className = "optDel";
+  newDel.setAttribute("aria-label",
+                      "Remove New Card 1972 O-Pee-Chee option");
+  newDel.textContent = "x";
+  keepPanel.appendChild(newDel);
+  result = await ac.clearOptions("Kept", {only: result.kept});
+  assert(result.ok && result.removed === 1,
+         "only the kept value is deleted: " + JSON.stringify(result));
+  assert(!document.querySelector('[aria-label="Remove Old Three option"]'),
+         "the kept value's control is gone");
+  assert(!!document.querySelector(
+             '[aria-label="Remove New Card 1972 O-Pee-Chee option"]'),
+         "the new card's control is untouched by the cleanup");
+  keepPanel.remove();
 
   //  ...and when the opener alone is not enough, the sequence the
   //  live page answered to next: the name typed into the box and Save
@@ -2495,6 +2607,21 @@ function assert(condition, what) {
          "the empty-state words reach the report: " + diag.text);
   emptyMsg.remove();
   document.getElementById("grid").hidden = false;
+  //  report-22: the page's own refusal when a save lands on a listing
+  //  it will not carry variations for - "the original listing did not
+  //  include them. To use variations, create a new listing." - travels
+  //  in the diagnosis however the page shows it: it is the sentence the
+  //  whole run has to be read against, and it never reached the log.
+  const refusalMsg = document.createElement("div");
+  refusalMsg.textContent = "Variations are not available because the " +
+    "original listing did not include them. To use variations, create " +
+    "a new listing.";
+  document.getElementById("editor").appendChild(refusalMsg);
+  diag = ac.gridDiagnosis("Card One");
+  assert(/original listing did not include them/i.test(diag.error || ""),
+         "the page's own refusal reaches the report: " +
+         JSON.stringify(diag.error));
+  refusalMsg.remove();
 
   result = ac.progressBadge("Card choice 3 of 40");
   assert(result.ok, "the badge shows: " + JSON.stringify(result));
@@ -2643,6 +2770,27 @@ function assert(condition, what) {
   assert(Array.prototype.some.call(document.querySelectorAll("#chips li"), function (li) {
     return li.textContent === "Card Named";
   }), "the card choice from the named box landed in the values list");
+  document.getElementById("valueBox").hidden = false;
+
+  //  Typed but never committed: the typeahead's echo is not the value
+  //  (report-22 - forty "entered" choices that no save ever contained).
+  //  The box is emptied - which closes the suggestion - before any
+  //  match is believed, and what did not commit gets the Add beside
+  //  the box, which the live editor's own note names as the control
+  //  that commits.
+  dom.window.__createPressed = 0;
+  document.getElementById("valueBox").hidden = true;
+  result = await ac.addValue("Card Echo");
+  assert(result.ok && result.strategy === "button Add",
+         "the echo is not believed - the Add commits: " +
+         JSON.stringify(result));
+  assert(Array.prototype.some.call(document.querySelectorAll("#chips li"), function (li) {
+    return li.textContent === "Card Echo";
+  }), "the card choice landed in the values list");
+  assert(!document.getElementById("acEcho"),
+         "no echo is left on the page");
+  assert(dom.window.__createPressed === 0,
+         "no control was pressed to find a box that was already there");
   document.getElementById("valueBox").hidden = false;
 
   const snapshot = ac.snapshot();
