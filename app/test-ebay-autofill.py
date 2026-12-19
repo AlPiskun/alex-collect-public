@@ -1181,6 +1181,19 @@ class FakeFillTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("did not finish loading", report["error"])
 
+    def test_a_verification_page_says_what_a_person_can_do(self):
+        #  Report-30: eBay served splashui/challenge instead of the
+        #  listing form; it answered ready (it has buttons), the
+        #  install died on it, and the run stopped at the first page
+        #  with "__ac is not defined" - words nobody can act on.
+        report, _session, _folder = self.run_fill(
+            {"ready": {"ready": False, "challenge": True,
+                       "url": "https://www.ebay.ca/splashui/challenge?ap=1"}},
+            photos=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("verification page", report["error"])
+        self.assertIn("run Fill again", report["error"])
+
     def test_applying_is_left_for_the_seller_when_the_dialog_has_no_apply(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
                      "ensureAttribute": {"ok": True},
@@ -1782,6 +1795,22 @@ function assert(condition, what) {
 (async function () {
   ac.init(cfg);
   assert(ac._helpers.allowed("List item") === false, "the List item button is refused");
+
+  //  eBay's bot check is a page of its own (report-30: it has
+  //  buttons, so the old ready() counted it as the listing form and
+  //  the install died there - the run stopped at the first page).
+  //  It is never ready, and it says so.
+  const realUrl = dom.window.location.href;
+  dom.window.history.replaceState(null, "",
+                                  "/splashui/challenge?ap=1&appName=orch");
+  let readyState = ac.ready();
+  assert(readyState.challenge === true && readyState.ready === false,
+         "the verification page is never ready: " +
+         JSON.stringify(readyState));
+  dom.window.history.replaceState(null, "", realUrl);
+  readyState = ac.ready();
+  assert(readyState.ready === true && readyState.challenge === false,
+         "the listing form is ready again: " + JSON.stringify(readyState));
 
   //  Before the dialog is open: the listing form alone is not the
   //  variations editor, and its own Custom label field is not the field
