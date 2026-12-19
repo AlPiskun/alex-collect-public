@@ -3339,7 +3339,8 @@ SCRIPT = r"""
       var el = pool[i];
       if (!enabled(el)) continue;
       if (el.closest && el.closest("tr, [role='row']")) continue;
-      if (!/(upload|add photos?|variation photos?)/i.test(squash(nameOf(el)))) continue;
+      if (!/(upload|browse|computer|choose|add photos?|variation photos?|\bfiles?\b)/i
+          .test(squash(nameOf(el)))) continue;
       return mark(el);
     }
     return "";
@@ -3452,11 +3453,18 @@ SCRIPT = r"""
     //  row's delete or Edit quantity.
     wanted = squash(wanted);
     if (!wanted || !ensureScope()) return { ok: false, reason: "no editor" };
+    //  The section shows the value cut short - report-31: every name
+    //  over fifty characters missed (HIT <= 50, MISS >= 51, clean
+    //  split) while the row sat right there. The first thirty
+    //  characters carry the card number, so they are unique.
+    var key = wanted.slice(0, 30);
     var pool = all("div, li, tr, dd, section, p", scopeEl());
     var cands = [];
     for (var i = 0; i < pool.length; i++) {
       var t = squash(textOf(pool[i]));
-      if (!t || t.length > 600 || t.indexOf(wanted) === -1) continue;
+      if (!t || t.length > 600) continue;
+      if (t.indexOf(wanted) === -1 &&
+          (wanted.length <= 30 || t.indexOf(key) === -1)) continue;
       cands.push({ el: pool[i], len: t.length });
     }
     var named = /(upload|add|browse|choose|select|file|photo|picture|image)/i;
@@ -3483,26 +3491,60 @@ SCRIPT = r"""
     });
     for (i = 0; i < prepared.length; i++) {
       var box = prepared[i].el;
+      var html = "";
+      try { html = squash(box.outerHTML || "").slice(0, 500); }
+      catch (e) { html = ""; }
       var inputs = all('input[type="file"]', box);
       if (inputs.length) {
-        return { ok: true, kind: "input", selector: mark(inputs[0]) };
+        return { ok: true, kind: "input", selector: mark(inputs[0]),
+                 html: html };
       }
       var ctrls = prepared[i].ctrls;
       for (c = 0; c < ctrls.length; c++) {
         if (named.test(squash(nameOf(ctrls[c])))) {
-          return { ok: true, kind: "button", selector: mark(ctrls[c]) };
+          return { ok: true, kind: "button", selector: mark(ctrls[c]),
+                   html: html };
         }
       }
       if (!prepared[i].gridish) {
         for (c = 0; c < ctrls.length; c++) {
           if (!squash(nameOf(ctrls[c]))) {
-            return { ok: true, kind: "button", selector: mark(ctrls[c]) };
+            return { ok: true, kind: "button", selector: mark(ctrls[c]),
+                     html: html };
           }
         }
       }
     }
     return { ok: false,
              reason: "no handle within reach of " + wanted.slice(0, 40) };
+  }
+  function photoPanelScan() {
+    //  What the click left behind (report-31: the option row's own
+    //  control was pressed and raised no chooser, no dialog input -
+    //  the panel it opened, if any, is invisible to the dialog
+    //  scan). One scan per run, into the trace.
+    if (!ensureScope()) return "";
+    var out = { files: 0, visibleFiles: 0, controls: [], texts: [] };
+    var inputs = all('input[type="file"]');
+    out.files = inputs.length;
+    for (var i = 0; i < inputs.length; i++) {
+      if (visible(inputs[i])) out.visibleFiles += 1;
+    }
+    var pool = all("button, [role='button'], a, label, input[type='button']",
+                   scopeEl());
+    for (i = 0; i < pool.length && out.controls.length < 25; i++) {
+      var n = squash(nameOf(pool[i]));
+      if (n && /(upload|browse|computer|choose|\bfiles?\b|photo|picture|image|media)/i
+          .test(n)) out.controls.push(n.slice(0, 40));
+    }
+    var els = all("div, span, p, h1, h2, h3, h4, h5, h6", scopeEl());
+    for (i = 0; i < els.length && out.texts.length < 12; i++) {
+      var t = squash(textOf(els[i]));
+      if (t && t.length < 80 && /(upload from|drag|drop|browse)/i.test(t)) {
+        out.texts.push(t.slice(0, 80));
+      }
+    }
+    return JSON.stringify(out).slice(0, 900);
   }
   function photoSectionEvidence() {
     //  The section's own markup, once per run, into the trace
@@ -3535,7 +3577,7 @@ SCRIPT = r"""
         size += h.length;
         sib = sib.nextElementSibling;
       }
-      return squash(parts.join(" ")).slice(0, 1200);
+      return squash(parts.join(" ")).slice(0, 2000);
     }
     return "";
   }
@@ -3678,6 +3720,7 @@ SCRIPT = r"""
     setPhotoSource: setPhotoSource,
     photoHandleFor: photoHandleFor,
     photoSectionEvidence: photoSectionEvidence,
+    photoPanelScan: photoPanelScan,
     clickSelector: clickSelector,
     commit: commit,
     snapshot: snapshot,
@@ -4468,17 +4511,21 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                 except Exception:
                     pick = {}
                 picked = isinstance(pick, dict) and bool(pick.get("ok"))
+                panel_scanned = False
                 if picked:
                     trace.write("photo section on %s (%s)"
                                 % (attribute,
                                    squash(pick.get("strategy") or "")))
+                    #  After the settle: the rows the bounce owed are
+                    #  built on the change, and the first capture
+                    #  (report-31) came back before they rendered.
+                    sleep(0.8)
                     try:
                         sec = ac("photoSectionEvidence", timeout=10.0)
                     except Exception:
                         sec = ""
                     if isinstance(sec, str) and sec:
                         trace.write("photo section html: %s" % sec)
-                    sleep(0.8)
                 else:
                     trace.write("photo section: %s" % squash(
                         (pick.get("reason") if isinstance(pick, dict)
@@ -4541,8 +4588,13 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                             handle = {}
                         if isinstance(handle, dict) and handle.get("ok"):
                             hsel = handle.get("selector")
+                            hkind = squash(handle.get("kind"))
+                            hhtml = squash(handle.get("html") or "")
+                            if hhtml:
+                                trace.write("value handle: %s %s"
+                                            % (hkind, hhtml))
                             if isinstance(hsel, str) and hsel:
-                                if squash(handle.get("kind")) == "input":
+                                if hkind == "input":
                                     try:
                                         hand = session.node_id(hsel)
                                         if hand:
@@ -4556,6 +4608,37 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                         attached = False
                                 else:
                                     attached = _chooser_attach(hsel, "value")
+                                    if not attached:
+                                        #  The click may have opened the
+                                        #  panel that carries the input
+                                        #  (report-31: no chooser came).
+                                        again = {}
+                                        try:
+                                            again = ac("photoHandleFor",
+                                                       label,
+                                                       timeout=15.0) or {}
+                                        except Exception:
+                                            again = {}
+                                        rsel = (again.get("selector")
+                                                if isinstance(again, dict)
+                                                else None)
+                                        if (isinstance(again, dict)
+                                                and again.get("ok")
+                                                and squash(again.get("kind")) == "input"
+                                                and isinstance(rsel, str)
+                                                and rsel):
+                                            try:
+                                                hand = session.node_id(rsel)
+                                                if hand:
+                                                    session.set_files(
+                                                        files=paths,
+                                                        object_id=hand)
+                                                    trace.write(
+                                                        "photos handed after "
+                                                        "the panel opened")
+                                                    attached = True
+                                            except Exception:
+                                                attached = False
                     if not attached:
                         #  Then the row's own photo control, and the
                         #  toolbar's "Upload from computer" if the row's
@@ -4581,6 +4664,14 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                             cell_html = ""
                         if isinstance(cell_html, str) and cell_html:
                             trace.write("photo cell: %s" % cell_html)
+                        if not panel_scanned:
+                            panel_scanned = True
+                            try:
+                                scan = ac("photoPanelScan", timeout=10.0)
+                            except Exception:
+                                scan = ""
+                            if isinstance(scan, str) and scan:
+                                trace.write("photo panel: %s" % scan)
                     if attached:
                         report["counts"]["photos"] += len(paths)
                         trace.write("photos attached for %s: %d"
