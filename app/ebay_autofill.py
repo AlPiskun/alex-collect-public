@@ -1046,12 +1046,30 @@ class Session:
         self.conn.call("DOM.setFileInputFiles", params, timeout=60.0)
 
     def chooser(self, enabled):
-        """Watch for the page opening a file chooser, so we can answer it."""
+        """Watch for the page opening a file chooser, so we can answer it.
+
+        Returns False when the target refuses the interception - the
+        one thing that would make every chooser wait time out while
+        the click itself was fine (report-31).
+        """
         try:
             self.conn.call("Page.setInterceptFileChooserDialog",
                            {"enabled": bool(enabled)}, timeout=10.0)
+            return True
         except CDPError:
-            pass
+            return False
+        except Exception:
+            return False
+
+    def click_at(self, x, y):
+        """A trusted mouse click at viewport coordinates."""
+        x, y = float(x), float(y)
+        for params in ({"type": "mouseMoved", "x": x, "y": y},
+                       {"type": "mousePressed", "x": x, "y": y,
+                        "button": "left", "clickCount": 1},
+                       {"type": "mouseReleased", "x": x, "y": y,
+                        "button": "left", "clickCount": 1}):
+            self.conn.call("Input.dispatchMouseEvent", params, timeout=10.0)
 
     def wait_chooser(self, timeout=6.0):
         """The file chooser's target node, or ``None`` when none opened."""
@@ -3465,52 +3483,60 @@ SCRIPT = r"""
       if (!t || t.length > 600) continue;
       if (t.indexOf(wanted) === -1 &&
           (wanted.length <= 30 || t.indexOf(key) === -1)) continue;
-      cands.push({ el: pool[i], len: t.length });
+      cands.push({ el: pool[i], len: t.length,
+                   exact: t.indexOf(wanted) !== -1 });
     }
     var named = /(upload|add|browse|choose|select|file|photo|picture|image)/i;
     var prepared = [];
     for (i = 0; i < cands.length; i++) {
       var bx = cands[i].el;
       var cs = all("button, [role='button'], a, label", bx);
-      var gridish = false;
+      var gridish = false, namedHit = false;
       for (var c = 0; c < cs.length; c++) {
         var nm = squash(nameOf(cs[c]));
         if (/^Remove .+ option$/i.test(nm) || /Edit quantity/i.test(nm)) {
           gridish = true;
         }
+        if (named.test(nm)) namedHit = true;
       }
       prepared.push({ el: bx, len: cands[i].len, gridish: gridish,
-                      ctrls: cs });
+                      exact: cands[i].exact, named: namedHit, ctrls: cs });
     }
-    //  The section's own rows before the grid's (a grid row's text
-    //  is short - its cells are inputs - so size alone would let a
-    //  bare grid row win over the option row we are after).
+    //  Report-31: the winner was a container whose text carried the
+    //  value but whose control did nothing when clicked. The row
+    //  with the Upload wording AND the value spelled out in full is
+    //  the option row; a bare grid row that merely mentions the SKU
+    //  has neither, and loses to it.
     prepared.sort(function (a, b) {
-      if (a.gridish !== b.gridish) return a.gridish ? 1 : -1;
+      var sa = (a.named ? 0 : 2) + (a.exact ? 0 : 1) + (a.gridish ? 4 : 0);
+      var sb = (b.named ? 0 : 2) + (b.exact ? 0 : 1) + (b.gridish ? 4 : 0);
+      if (sa !== sb) return sa - sb;
       return a.len - b.len;
     });
+    function ohs(el) {
+      try { return squash(el && el.outerHTML || "").slice(0, 300); }
+      catch (e) { return ""; }
+    }
     for (i = 0; i < prepared.length; i++) {
       var box = prepared[i].el;
-      var html = "";
-      try { html = squash(box.outerHTML || "").slice(0, 500); }
-      catch (e) { html = ""; }
+      var html = ohs(box);
       var inputs = all('input[type="file"]', box);
       if (inputs.length) {
         return { ok: true, kind: "input", selector: mark(inputs[0]),
-                 html: html };
+                 control: ohs(inputs[0]), html: html };
       }
       var ctrls = prepared[i].ctrls;
       for (c = 0; c < ctrls.length; c++) {
         if (named.test(squash(nameOf(ctrls[c])))) {
           return { ok: true, kind: "button", selector: mark(ctrls[c]),
-                   html: html };
+                   control: ohs(ctrls[c]), html: html };
         }
       }
       if (!prepared[i].gridish) {
         for (c = 0; c < ctrls.length; c++) {
           if (!squash(nameOf(ctrls[c]))) {
             return { ok: true, kind: "button", selector: mark(ctrls[c]),
-                     html: html };
+                     control: ohs(ctrls[c]), html: html };
           }
         }
       }
@@ -3522,20 +3548,34 @@ SCRIPT = r"""
     //  What the click left behind (report-31: the option row's own
     //  control was pressed and raised no chooser, no dialog input -
     //  the panel it opened, if any, is invisible to the dialog
-    //  scan). One scan per run, into the trace.
+    //  scan). One scan per run, into the trace - and now: are the
+    //  option rows ON the page at all (the "(0/12 photos)" count),
+    //  and what do the section's buttons actually call themselves?
     if (!ensureScope()) return "";
-    var out = { files: 0, visibleFiles: 0, controls: [], texts: [] };
+    var out = { files: 0, visibleFiles: 0, rows: 0, controls: [],
+                buttons: [], texts: [] };
     var inputs = all('input[type="file"]');
     out.files = inputs.length;
     for (var i = 0; i < inputs.length; i++) {
       if (visible(inputs[i])) out.visibleFiles += 1;
     }
+    var body = squash(scopeEl().textContent || "");
+    var hits = body.match(/\(\d+\/\d+ photos?\)/g);
+    out.rows = hits ? hits.length : 0;
     var pool = all("button, [role='button'], a, label, input[type='button']",
                    scopeEl());
     for (i = 0; i < pool.length && out.controls.length < 25; i++) {
       var n = squash(nameOf(pool[i]));
       if (n && /(upload|browse|computer|choose|\bfiles?\b|photo|picture|image|media)/i
           .test(n)) out.controls.push(n.slice(0, 40));
+    }
+    var seen = {};
+    for (i = 0; i < pool.length && out.buttons.length < 10; i++) {
+      var bn = squash(nameOf(pool[i]));
+      if (bn && bn.length <= 30 && !seen[bn]) {
+        seen[bn] = 1;
+        out.buttons.push(bn);
+      }
     }
     var els = all("div, span, p, h1, h2, h3, h4, h5, h6", scopeEl());
     for (i = 0; i < els.length && out.texts.length < 12; i++) {
@@ -3544,7 +3584,50 @@ SCRIPT = r"""
         out.texts.push(t.slice(0, 80));
       }
     }
-    return JSON.stringify(out).slice(0, 900);
+    return JSON.stringify(out).slice(0, 1400);
+  }
+  function boxFor(selector) {
+    //  A real mouse at the control's centre (report-31: the DOM
+    //  click landed and raised nothing - some pickers only answer a
+    //  trusted event). Hover first, the way a person would: the
+    //  upload affordance can be revealed by it. Coordinates climb
+    //  out of embedded frames so CDP's viewport sees the same point
+    //  - and when the frame is cross-origin (no frameElement to
+    //  climb) the flag comes back false and the caller stays with
+    //  the in-page click instead of trusting a wrong point.
+    var hits = all(selector);
+    if (!hits.length) return null;
+    var el = hits[0];
+    try {
+      if (el.scrollIntoView) {
+        try { el.scrollIntoView({ block: "center", inline: "center" }); }
+        catch (e) { el.scrollIntoView(); }
+      }
+    } catch (e) { /* none */ }
+    var evs = ["pointerover", "mouseover", "pointerenter", "mouseenter",
+               "pointermove", "mousemove"];
+    for (var i = 0; i < evs.length; i++) {
+      try {
+        el.dispatchEvent(new MouseEvent(evs[i], {
+          bubbles: /over|move/.test(evs[i]),
+          cancelable: true, view: window
+        }));
+      } catch (e) { /* none */ }
+    }
+    var r = el.getBoundingClientRect();
+    var x = r.left, y = r.top, safe = window === window.top;
+    try {
+      var f = window.frameElement, guard = 0;
+      while (f && guard < 6) {
+        var fr = f.getBoundingClientRect();
+        x += fr.left; y += fr.top;
+        f = f.frameElement; guard += 1;
+      }
+      if (window.frameElement) safe = true;
+    } catch (e) { safe = false; }
+    return { x: Math.round(x), y: Math.round(y),
+             w: Math.round(r.width), h: Math.round(r.height),
+             safe: !!safe };
   }
   function photoSectionEvidence() {
     //  The section's own markup, once per run, into the trace
@@ -3558,26 +3641,29 @@ SCRIPT = r"""
         if (/^use default photos$/i.test(squash(textOf(os[j])))) marker = true;
       }
       if (!marker) continue;
-      //  The section's own markup: the heading above it, the
-      //  dropdown, and whatever rows sit beside it - never an
-      //  ancestor that would swallow the whole editor.
-      var parts = [];
-      var prev = sels[i].previousElementSibling;
-      if (prev) {
-        try { parts.push(prev.outerHTML || ""); } catch (e) { /* none */ }
+      //  The whole section, not just the dropdown (report-31: the
+      //  capture stopped at span+select even after the settle - the
+      //  option rows, when they build, sit beside or above the
+      //  select, never under it). Climb while the parent is still
+      //  section-sized; past that, take a window centred on the
+      //  select so the rows land without swallowing the editor.
+      var root = sels[i];
+      for (var up = 0; up < 4 && root.parentElement; up++) {
+        var ph = "";
+        try { ph = root.parentElement.outerHTML || ""; } catch (e) { break; }
+        if (!ph || ph.length > 3000) break;
+        root = root.parentElement;
       }
-      try { parts.push(sels[i].outerHTML || ""); } catch (e) { /* none */ }
-      var size = parts.join(" ").length;
-      var sib = sels[i].nextElementSibling;
-      while (sib && size < 1200) {
-        var h = "";
-        try { h = sib.outerHTML || ""; } catch (e) { h = ""; }
-        if (!h) break;
-        parts.push(h);
-        size += h.length;
-        sib = sib.nextElementSibling;
+      var h = "";
+      try { h = root.outerHTML || ""; } catch (e) { h = ""; }
+      if (h.length > 2000) {
+        var at = h.indexOf("msku-photos_options");
+        if (at < 0) at = h.indexOf("<select");
+        if (at < 0) at = 0;
+        var start = at > 700 ? at - 700 : 0;
+        h = h.slice(start, start + 2000);
       }
-      return squash(parts.join(" ")).slice(0, 2000);
+      return squash(h);
     }
     return "";
   }
@@ -3721,6 +3807,7 @@ SCRIPT = r"""
     photoHandleFor: photoHandleFor,
     photoSectionEvidence: photoSectionEvidence,
     photoPanelScan: photoPanelScan,
+    boxFor: boxFor,
     clickSelector: clickSelector,
     commit: commit,
     snapshot: snapshot,
@@ -4542,9 +4629,34 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                         #  control that opens a picker).
                         trace.write("answer the file chooser for %s (%s)"
                                     % (label, how))
-                        session.chooser(True)
+                        if session.chooser(True) is False:
+                            trace.write("chooser intercept refused - "
+                                        "clicking without it")
                         try:
-                            ac("clickSelector", sel, timeout=20.0)
+                            #  A trusted mouse where the target allows one
+                            #  (report-31: the DOM click landed and
+                            #  raised nothing); boxFor also hovers the
+                            #  control first, the way a person would.
+                            clicked = False
+                            try:
+                                geo = ac("boxFor", sel, timeout=15.0)
+                            except Exception:
+                                geo = None
+                            if (isinstance(geo, dict)
+                                    and geo.get("safe")
+                                    and geo.get("w", 0) > 0
+                                    and geo.get("h", 0) > 0):
+                                cx = geo["x"] + geo["w"] / 2.0
+                                cy = geo["y"] + geo["h"] / 2.0
+                                try:
+                                    session.click_at(cx, cy)
+                                    clicked = True
+                                    trace.write("trusted click at "
+                                                "%.0f,%.0f" % (cx, cy))
+                                except Exception:
+                                    clicked = False
+                            if not clicked:
+                                ac("clickSelector", sel, timeout=20.0)
                             node = session.wait_chooser(timeout=6.0)
                             trace.write("\u2190 chooser %s" % (
                                 "a file input" if node is not None
@@ -4590,9 +4702,11 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                             hsel = handle.get("selector")
                             hkind = squash(handle.get("kind"))
                             hhtml = squash(handle.get("html") or "")
-                            if hhtml:
-                                trace.write("value handle: %s %s"
-                                            % (hkind, hhtml))
+                            hctrl = squash(handle.get("control") or "")
+                            if hhtml or hctrl:
+                                trace.write(
+                                    "value handle: %s control=%s box=%s"
+                                    % (hkind, hctrl, hhtml))
                             if isinstance(hsel, str) and hsel:
                                 if hkind == "input":
                                     try:
