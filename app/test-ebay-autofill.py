@@ -2560,6 +2560,38 @@ function assert(condition, what) {
   assert(values.indexOf("12.50") !== -1, "the price input holds 12.50: " + values.join("|"));
   assert(values.indexOf("3") !== -1, "the quantity input holds 3: " + values.join("|"));
 
+  //  eBay's SKU ceiling is eighty characters (report-27: one card's
+  //  grade notes rode along to 262 and the listing would not take
+  //  it). The cap is on the input, where every caller funnels.
+  result = await ac.setCell("Card One", "sku",
+                           "OPC1967-6-Simpson-" + "grade-notes-".repeat(30));
+  assert(result.ok, "an over-long SKU still fills: " + JSON.stringify(result));
+  const skuNow = ac._helpers.rowFor("Card One").querySelectorAll("input")[0];
+  assert(skuNow.value.length === 80,
+         "the SKU is capped at eighty characters: " + skuNow.value.length);
+  result = await ac.setCell("Card One", "sku", "ABC-1");
+  assert(result.ok && skuNow.value === "ABC-1",
+         "the short SKU fills as itself: " + JSON.stringify(result));
+
+  //  The price field rewrites what it is given (report-27: every
+  //  whole-number price came back "did not keep the value" - 35
+  //  reads as 35.00 after the blur - while every two-decimal price
+  //  passed). The money is the same; the string is not.
+  const priceNow = ac._helpers.rowFor("Card One").querySelectorAll("input")[1];
+  const reformatPrice = function () {
+    if (this.value) this.value = parseFloat(this.value).toFixed(2);
+  };
+  priceNow.addEventListener("blur", reformatPrice);
+  result = await ac.setCell("Card One", "price", "35");
+  assert(result.ok,
+         "a whole number survives the field's own reformat: " +
+         JSON.stringify(result));
+  assert(priceNow.value === "35.00", "the field kept the money: " + priceNow.value);
+  priceNow.removeEventListener("blur", reformatPrice);
+  result = await ac.setCell("Card One", "price", "12.50");
+  assert(result.ok && priceNow.value === "12.50",
+         "the decimal price is left exact: " + JSON.stringify(result));
+
   //  The value chip carries the same words as the row and a delete button
   //  of its own: the grid's row is still the row - the chip's lone button
   //  must never make it the row the fields are filled in (report-15's
@@ -2607,6 +2639,44 @@ function assert(condition, what) {
   assert(photoSelector, "the photo control is marked: " + photoSelector);
   result = ac.clickSelector(photoSelector);
   assert(result.ok, "the photo control clicks: " + JSON.stringify(result));
+
+  //  The live photo cell's control carries no words (report-27: the
+  //  old fallback marked the cell itself, clicked a bare <td>, and no
+  //  chooser ever opened - 0 of 80 attached). A wordless button
+  //  inside the cell is still the control.
+  const oneRow = ac._helpers.rowFor("Card One");
+  const onePhoto = oneRow.querySelector('button[aria-label="Add photo"]');
+  const keptAria = onePhoto.getAttribute("aria-label");
+  const keptText = onePhoto.textContent;
+  onePhoto.removeAttribute("aria-label");
+  onePhoto.textContent = "";
+  const wordless = ac.photoButton("Card One");
+  assert(wordless && document.querySelector(wordless) === onePhoto,
+         "the wordless button in the cell is the photo control: " + wordless);
+  onePhoto.setAttribute("aria-label", keptAria);
+  onePhoto.textContent = keptText;
+
+  //  The toolbar's own words for it - "Upload from computer" from the
+  //  photo page - and never a row's control, which has its own try.
+  const upload = document.createElement("button");
+  upload.type = "button";
+  upload.textContent = "Upload from computer";
+  document.getElementById("editor").appendChild(upload);
+  const rowUpload = document.createElement("button");
+  rowUpload.type = "button";
+  rowUpload.textContent = "Upload photos";
+  oneRow.lastChild.appendChild(rowUpload);
+  const foundUpload = ac.uploadButton();
+  assert(foundUpload && document.querySelector(foundUpload) === upload,
+         "the toolbar's upload control, not the row's: " + foundUpload);
+  upload.remove();
+  rowUpload.remove();
+
+  //  When nothing attached, the trace gets the cell itself - the
+  //  control the next report has to see.
+  const evidence = ac.photoEvidence("Card One");
+  assert(/<td|<tr/i.test(evidence) && evidence.length > 10,
+         "the photo cell is captured: " + evidence.slice(0, 60));
 
   //  The page keeps the combinations the template had until it is told to
   //  rebuild them from the values just entered (report-15): "Update
