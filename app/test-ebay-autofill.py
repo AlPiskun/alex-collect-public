@@ -1060,10 +1060,14 @@ class FakeFillTests(unittest.TestCase):
         responses = {"ready": {"ready": True}, "inVariations": True,
                      "ensureAttribute": {"ok": True},
                      "addValue": {"ok": True},
-                     "toGrid": {"ok": True, "strategy": "clicked Continue"},
+                     "toGrid": {"ok": True, "strategy": "clicked Continue",
+                                "pageSaid": "Variations are not available "
+                                            "because the original listing "
+                                            "did not include them."},
                      "gridReady": False,
                      "updateVariations": {"ok": True,
-                                          "clicked": "Update variations"},
+                                          "clicked": "Update variations",
+                                          "pageSaid": ""},
                      "gridDiagnosis": {"ok": True,
                                        "text": "no variations were available",
                                        "rows": 0, "dialog": "",
@@ -1077,6 +1081,9 @@ class FakeFillTests(unittest.TestCase):
         self.assertIn("no variations were available", report["error"])
         self.assertIn("original listing did not include them",
                       report["error"])
+        #  the sentence is caught at the save that was refused, not
+        #  only at diagnosis time when the toast is already gone
+        self.assertIn("the page said", report["error"])
         self.assertTrue(any(name == "gridDiagnosis"
                             for name, *_rest in session.calls))
         text = (folder / af.LOG_FILE).read_text(encoding="utf-8")
@@ -1583,13 +1590,25 @@ FIXTURE = """<!doctype html>
   document.getElementById("applyBtn").addEventListener("click", function () {
     window.__applied = true;
   });
+  function appendChip(value) {
+    var li = document.createElement("li");
+    li.textContent = value;
+    //  A committed value carries its own delete control - the marker
+    //  that separates a chip from the typeahead's echo (report-23).
+    //  No text of its own: the chip's text has to stay exactly the
+    //  value the checks match against.
+    var del = document.createElement("button");
+    del.type = "button";
+    del.setAttribute("aria-label", "Remove " + value + " option");
+    del.addEventListener("click", function () { li.remove(); });
+    li.appendChild(del);
+    document.getElementById("chips").appendChild(li);
+  }
   function addNow() {
     var box = document.getElementById("valueBox");
     var value = box.value.trim();
     if (!value) return;
-    var li = document.createElement("li");
-    li.textContent = value;
-    document.getElementById("chips").appendChild(li);
+    appendChip(value);
     box.value = "";
   }
   document.getElementById("addBtn").addEventListener("click", addNow);
@@ -1606,9 +1625,7 @@ FIXTURE = """<!doctype html>
   function addFrom(box) {
     var value = box.value.trim();
     if (!value) return;
-    var li = document.createElement("li");
-    li.textContent = value;
-    document.getElementById("chips").appendChild(li);
+    appendChip(value);
     box.value = "";
   }
   document.getElementById("ownValue").addEventListener("keydown", function (event) {
@@ -2405,10 +2422,20 @@ function assert(condition, what) {
 
   result = await ac.addValue("Card One");
   assert(result.ok && !result.skipped, "first card choice typed: " + JSON.stringify(result));
+  //  report-23: "entered" has to mean a chip with its own delete
+  //  control - the echo of a typed name carries no such control.
+  assert(result.listed === true,
+         "the value carries its delete control: " + JSON.stringify(result));
+  assert(/li/.test(result.via || ""),
+         "the match was found in the values list: " + JSON.stringify(result.via));
   result = await ac.addValue("Card Two");
   assert(result.ok, "second card choice typed: " + JSON.stringify(result));
+  assert(result.listed === true,
+         "the second value carries its delete control too: " + JSON.stringify(result));
   result = await ac.addValue("Card One");
   assert(result.ok && result.skipped, "the repeat was noticed, not typed twice");
+  assert(result.listed === true,
+         "the skip is backed by the delete control: " + JSON.stringify(result));
   assert(document.querySelectorAll("#chips li").length === 2, "two chips in the dialog");
 
   //  Where the page shows a value it cuts a long name short (report-15:
@@ -2622,6 +2649,57 @@ function assert(condition, what) {
          "the page's own refusal reaches the report: " +
          JSON.stringify(diag.error));
   refusalMsg.remove();
+  //  …and the count of values that hold their own delete control -
+  //  the number only committed values reach (report-23).
+  const countPanel = document.createElement("div");
+  countPanel.id = "countPanel";
+  const countKeeper = document.createElement("button");
+  countKeeper.setAttribute("aria-label", "Create your own - Counted");
+  countKeeper.textContent = "+ Create your own - Counted";
+  countPanel.appendChild(countKeeper);
+  for (const value of ["Counted One", "Counted Two"]) {
+    const del = document.createElement("button");
+    del.className = "optDel";
+    del.setAttribute("aria-label", "Remove " + value + " option");
+    del.textContent = "x";
+    del.addEventListener("click", function () { del.remove(); });
+    countPanel.appendChild(del);
+  }
+  editor.appendChild(countPanel);
+  diag = ac.gridDiagnosis("Card One", "Counted");
+  assert(diag.values === 2,
+         "the value count reaches the diagnosis: " + JSON.stringify(diag.values));
+  countPanel.remove();
+
+  //  report-22/23: eBay's refusal lives in a toast that dies in
+  //  seconds - caught right after each save press, not at diagnosis
+  //  time when it is already gone.
+  result = await ac.pageRefusal();
+  assert(result === "", "a clean page refuses nothing: " + JSON.stringify(result));
+  const toast = document.createElement("div");
+  toast.id = "acToast";
+  toast.textContent = "Variations are not available because the " +
+    "original listing did not include them. To use variations, create " +
+    "a new listing.";
+  document.getElementById("editor").appendChild(toast);
+  result = await ac.pageRefusal();
+  assert(/original listing did not include them/i.test(result),
+         "the toast is caught while it is up: " + JSON.stringify(result));
+  toast.remove();
+
+  //  …and the evidence names the echo for what it is: a suggestion
+  //  div holds the typed name but no delete control.
+  const probeBox = document.getElementById("msku-custom-option-input");
+  probeBox.value = "Echo Probe 1967";
+  probeBox.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  const echoEv = ac.valueEvidence("Echo Probe 1967");
+  assert(/acEcho/.test(echoEv.via || ""),
+         "the echo is named: " + JSON.stringify(echoEv));
+  assert(echoEv.listed === false,
+         "the echo holds no delete control: " + JSON.stringify(echoEv));
+  const echoNode = document.getElementById("acEcho");
+  if (echoNode) echoNode.remove();
+  probeBox.value = "";
 
   result = ac.progressBadge("Card choice 3 of 40");
   assert(result.ok, "the badge shows: " + JSON.stringify(result));

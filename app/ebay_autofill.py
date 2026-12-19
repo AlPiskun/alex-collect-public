@@ -1381,9 +1381,19 @@ SCRIPT = r"""
     //  quantity, sku, delete). The value chip in the panel is a row
     //  only to itself: its lone delete button must never make it the
     //  row the grid's fields are filled in (report-15's chips sit in
-    //  the same list as the words the grid rows carry).
+    //  the same list as the words the grid rows carry) - and neither
+    //  is the values *list*, which since report-23 carries one
+    //  "Remove <value> option" control per chip and nothing else to
+    //  fill in.
     if (all("td, [role='cell'], [role='gridcell']", row).length) return true;
-    return all("input, textarea, button, [role='button']", row).length >= 2;
+    var controls = all("input, textarea, button, [role='button']", row);
+    if (controls.length < 2) return false;
+    for (var c = 0; c < controls.length; c++) {
+      var label = squash(controls[c].getAttribute &&
+                         controls[c].getAttribute("aria-label"));
+      if (!OPTION_REMOVE.test(label)) return true;
+    }
+    return false;
   }
   function sameValueText(text, wanted) {
     //  The value's own words, or the start of them: where the page
@@ -1416,7 +1426,20 @@ SCRIPT = r"""
     for (i = 0; i < rows.length; i++) {
       if (isCombinationsRow(rows[i])) return rows[i];
     }
-    if (rows.length) return rows[0];
+    //  A values chip is not a row however many controls it grew: its
+    //  own "Remove <value> option" button (the live list's, and the
+    //  fixture's since report-23) is the one control it carries, and
+    //  the row the grid's fields are filled in is never it.
+    for (i = 0; i < rows.length; i++) {
+      var controls = all("input, textarea, button, [role='button']", rows[i]);
+      var onlyDeletes = controls.length > 0;
+      for (var c = 0; c < controls.length && onlyDeletes; c++) {
+        var ctrl = squash(controls[c].getAttribute &&
+                          controls[c].getAttribute("aria-label"));
+        if (!OPTION_REMOVE.test(ctrl)) onlyDeletes = false;
+      }
+      if (!onlyDeletes) return rows[i];
+    }
     return loose || (exact.length ? rowScope(exact[0]) : null);
   }
 
@@ -1550,27 +1573,81 @@ SCRIPT = r"""
     }
     return null;
   }
-  function hasValue(wanted) {
+  function findValue(wanted) {
+    //  The element that holds the card choice's name - a chip in the
+    //  values list, or the typeahead's echo of it - so the run can say
+    //  WHERE a match came from (report-23: forty "typed" answers from
+    //  a hidden box, with no way to tell chips from the echo).
     wanted = squash(wanted).toLowerCase();
-    if (!wanted) return false;
+    if (!wanted) return null;
     var pool = all("li, span, div, option, td, th, [role='option'], [role='listitem'], button",
                    scopeEl());
     for (var i = 0; i < pool.length && i < 1500; i++) {
       var text = squash(pool[i].textContent).toLowerCase()
-        .replace(/(\u2026|\.{3})+$/, "");
+        .replace(/(…|\.{3})+$/, "");
       if (!text) continue;
-      if (text === wanted) return true;
+      if (text === wanted) return pool[i];
       //  Where the page shows a value it cuts a long name at about fifty
       //  characters (report-15: every card choice that failed the exact
       //  match was longer than every one that passed, and the cut names
       //  were on the page all along). The chip that holds the start of
       //  the wanted name is the wanted name.
       if (text.length >= 24 && wanted.length > text.length &&
-          wanted.indexOf(text) === 0) return true;
+          wanted.indexOf(text) === 0) return pool[i];
     }
-    return false;
+    return null;
   }
-
+  function hasValue(wanted) { return !!findValue(wanted); }
+  function valueEvidence(wanted) {
+    //  What the page actually holds for this card choice: whether the
+    //  value has its own delete control - "Remove <value> option", the
+    //  marker only a committed value carries (the typeahead's echo has
+    //  none) - whether the match sits inside the values list, and
+    //  which element matched. The three fields travel in every
+    //  addValue/checkValue answer so the next report can say whether
+    //  "entered" meant a chip or the page's echo.
+    var out = { listed: false, inList: false, via: "" };
+    try {
+      var el = findValue(wanted);
+      if (el) {
+        var tag = String(el.tagName || "?").toLowerCase();
+        var id = el.id ? "#" + String(el.id).slice(0, 24) : "";
+        var cls = "";
+        if (el.className && typeof el.className === "string") {
+          cls = "." + el.className.trim().split(/\s+/).slice(0, 2).join(".");
+        }
+        out.via = (tag + id + cls).slice(0, 60);
+        var node = el;
+        for (var up = 0; up < 7 && node; up++) {
+          if (node.querySelectorAll) {
+            var kids = node.querySelectorAll("button, [role='button']");
+            for (var b = 0; b < kids.length; b++) {
+              var kid = squash(kids[b].getAttribute &&
+                               kids[b].getAttribute("aria-label"));
+              if (OPTION_REMOVE.test(kid)) { out.inList = true; break; }
+            }
+          }
+          if (out.inList) break;
+          node = node.parentElement;
+        }
+      }
+      var pool = all("button, [role='button']", scopeEl());
+      var own = squash(wanted).toLowerCase();
+      for (var p = 0; p < pool.length; p++) {
+        var label = squash(pool[p].getAttribute &&
+                           pool[p].getAttribute("aria-label"));
+        var hit = OPTION_REMOVE.exec(label);
+        if (hit && squash(hit[1]).toLowerCase() === own) {
+          out.listed = true;
+          break;
+        }
+      }
+    } catch (error) {
+      out.via = out.via ||
+        ("evidence failed: " + String(error && error.message || error).slice(0, 40));
+    }
+    return out;
+  }
   var KEEPER = /create your own|add (a |an |another |new |your )?(own )?(value|option|choice)/i;
   var BOX_ID = /custom.option|option.input|add.value|value.(box|input|field)/i;
   //  Word-bounded: the live box's own id is msku-custom-option-input, and
@@ -2307,8 +2384,16 @@ SCRIPT = r"""
         var pick = findSaveFor(input);
         if (pick.el) {
           var saved = safeClick(pick.el);
-          if (saved.ok) notes.push("pressed 'Save'");
-          else notes.push("pressing 'Save' refused: " + squash(saved.reason || ""));
+          if (saved.ok) {
+            notes.push("pressed 'Save'");
+            //  This Save is a commit the page can refuse (report-23:
+            //    the toast is gone before any later step looks) - catch
+            //  the sentence while it is on the page.
+            var doorSaid = await pageRefusal();
+            if (doorSaid) notes.push("the page said: " + doorSaid);
+          } else {
+            notes.push("pressing 'Save' refused: " + squash(saved.reason || ""));
+          }
         } else {
           notes.push("no Save for the name box" +
                      (pick.notes.length ? " (" + pick.notes.join(", ") + ")" : ""));
@@ -2514,14 +2599,20 @@ SCRIPT = r"""
     if (hasValue(value)) {
       //  …unless it is only the typeahead's echo of an earlier try:
       //  empty the box - which closes the suggestion - and believe the
-      //  skip only if the name stays (report-22).
+      //  skip only if the name stays AND carries its delete control,
+      //  the marker only a committed value has (report-23).
       var held = valueBox();
       if (held) {
         if (squash(held.value)) setNativeValue(held, "");
         blur(held);
         await sleep(100);
       }
-      if (hasValue(value)) return { ok: true, skipped: true };
+      if (hasValue(value)) {
+        var first = valueEvidence(value);
+        if (first.listed) {
+          return { ok: true, skipped: true, listed: true, via: first.via };
+        }
+      }
     }
     var box = await ensureValueBox();
     if (!box) return { ok: false, reason: "no value box in the variations editor" };
@@ -2534,27 +2625,39 @@ SCRIPT = r"""
     //  chips stay. Only a name that survives that counts, and what the
     //  box alone could not commit is pressed with the Add beside it -
     //  the live editor's own rule: Enter does not commit here, the Add
-    //  does.
+    //  does. The box is NOT emptied after that press: a commit the
+    //  button starts reads the box a beat later, and wiping it here
+    //  took the text out from under that read (report-23). Whatever a
+    //  match turns out to be is named by listed/via instead.
     await sleep(150);
     if (squash(box.value)) setNativeValue(box, "");
     blur(box);
     var took = await waitFor(function () {
       return hasValue(value) ? true : null;
     }, 700);
-    if (took) return { ok: true, strategy: "typed" };
+    if (took) {
+      var ev = valueEvidence(value);
+      return { ok: true, strategy: "typed",
+               listed: ev.listed, inList: ev.inList, via: ev.via };
+    }
     setNativeValue(box, value);
     var confirm = await confirmNear(box);
     if (confirm) {
-      if (squash(box.value)) setNativeValue(box, "");
       blur(box);
-      took = await waitFor(function () { return hasValue(value) ? true : null; }, 700);
-      if (took) return { ok: true, strategy: "button " + confirm };
+      took = await waitFor(function () { return hasValue(value) ? true : null; }, 1500);
+      if (took) {
+        var ev2 = valueEvidence(value);
+        return { ok: true, strategy: "button " + confirm,
+                 listed: ev2.listed, inList: ev2.inList, via: ev2.via };
+      }
     }
     blur(box);
-    return { ok: false, retry: true,
-             reason: "the editor did not accept the card choice (" +
-                     boxDiagnosis(box) + ")",
-             box: boxState(box) };
+    var failed = { ok: false, retry: true,
+                   reason: "the editor did not accept the card choice (" +
+                           boxDiagnosis(box) + ")",
+                   box: boxState(box) };
+    failed.listed = valueEvidence(value).listed;
+    return failed;
   }
   async function prepareValue(value) {
     //  Focus the box and select whatever is in it, so the browser's own
@@ -2589,20 +2692,32 @@ SCRIPT = r"""
     var took = await waitFor(function () {
       return hasValue(value) ? true : null;
     }, 800);
-    if (took) return { ok: true, strategy: "typed" };
+    if (took) {
+      var ev = valueEvidence(value);
+      return { ok: true, strategy: "typed",
+               listed: ev.listed, inList: ev.inList, via: ev.via };
+    }
     box = valueBox();
     if (box) setNativeValue(box, value);
     var confirm = box ? await confirmNear(box) : "";
     if (confirm) {
-      if (box && squash(box.value)) setNativeValue(box, "");
+      //  No emptying after the press - the commit reads the box a beat
+      //  later (report-23) - and a longer wait: the live page's own
+      //  answer arrives after a round trip.
       blur(box);
-      took = await waitFor(function () { return hasValue(value) ? true : null; }, 700);
-      if (took) return { ok: true, strategy: "button " + confirm };
+      took = await waitFor(function () { return hasValue(value) ? true : null; }, 1500);
+      if (took) {
+        var ev2 = valueEvidence(value);
+        return { ok: true, strategy: "button " + confirm,
+                 listed: ev2.listed, inList: ev2.inList, via: ev2.via };
+      }
     }
-    return { ok: false,
-             reason: "the editor did not accept the card choice (" +
-                     boxDiagnosis(box) + ")",
-             box: boxState(box) };
+    var failed = { ok: false,
+                   reason: "the editor did not accept the card choice (" +
+                           boxDiagnosis(box) + ")",
+                   box: boxState(box) };
+    failed.listed = valueEvidence(value).listed;
+    return failed;
   }
   function progressBadge(message) {
     //  Report-17: ninety seconds of typing with nothing moving on
@@ -2650,14 +2765,18 @@ SCRIPT = r"""
     if (shown) shown.textContent = text;
     return { ok: true, shown: text };
   }
-  function gridDiagnosis(sample) {
+  function gridDiagnosis(sample, name) {
     //  What the combinations area shows when the wait gives up
     //  (report-17: the seller only ever saw "no variations were
     //  available" after saving - the refusal itself has to carry
-    //  those words): the table's own words, its row count, and the
-    //  rows dialog if it is still open on the page.
-    var out = { ok: true, text: "", rows: 0, dialogs: [], error: "" };
+    //  those words): the table's own words, its row count, the
+    //  values the attribute holds with their own delete controls
+    //  (report-23: chips vs the typeahead's echo), and the rows
+    //  dialog if it is still open on the page.
+    var out = { ok: true, text: "", rows: 0, dialogs: [], error: "",
+                values: 0 };
     try {
+      if (name) out.values = optionRemoveButtons(name).buttons.length;
       var hs = headers();
       var table = hs.length && hs[0].closest ? hs[0].closest("table") : null;
       if (table) {
@@ -2676,7 +2795,7 @@ SCRIPT = r"""
       //  travels in the diagnosis however the page shows it.
       if (document.body) {
         var refusal = squash(document.body.textContent)
-          .match(/variations are not available because[^]{0,200}/i);
+          .match(/variations are not available[^]{0,8}because[^]{0,200}/i);
         if (refusal) out.error = squash(refusal[0]).slice(0, 220);
       }
       out.dialogs = dialogTexts();
@@ -2750,6 +2869,27 @@ SCRIPT = r"""
     }
     return out;
   }
+  async function pageRefusal() {
+    //  eBay answers a refused save with a toast or banner that lives
+    //  only a few seconds (report-22/23: "Variations are not available
+    //  because the original listing did not include them. To use
+    //  variations, create a new listing." never reached a single
+    //  capture - dialogTexts only reads open dialogs). Polled right
+    //  after each save press, so the sentence the page answered with
+    //  travels into the trace and the refusal line, and the run can
+    //  say WHICH save was refused. The words may arrive split across
+    //  elements, so a few characters are allowed between them.
+    var pattern = /variations are not available[^]{0,8}because[^]{0,200}/i;
+    for (var t = 0; t < 8; t++) {
+      if (t) await sleep(400);
+      try {
+        if (!document.body) continue;
+        var hit = squash(document.body.textContent).match(pattern);
+        if (hit) return squash(hit[0]).slice(0, 220);
+      } catch (error) { /* the page is mid-re-render */ }
+    }
+    return "";
+  }
   async function dismissStaleDialogs() {
     //  The add-attribute panel this run opens to reach the values can
     //  outlive its Cancel (report-19: it was still on the page when the
@@ -2796,7 +2936,11 @@ SCRIPT = r"""
       }
     }
     if (closed) await sleep(400);
-    return { ok: true, closed: closed, saved: saved, panels: panels };
+    //  Every Save here is a commit the page can refuse (report-23:
+    //  the refusal toast was gone before any diagnosis ran).
+    var pageSaid = saved ? await pageRefusal() : "";
+    return { ok: true, closed: closed, saved: saved, panels: panels,
+             pageSaid: pageSaid };
   }
   async function toGrid(sample) {
     if (gridPresent(sample)) return { ok: true, strategy: "already open", action: "none" };
@@ -2834,10 +2978,15 @@ SCRIPT = r"""
       if (want.action === "continue" || want.action === "next") {
         answered = await answerRowsDialog(before);
       }
+      //  Continue is a save too - and its refusal is the sentence the
+      //  whole run has to be read against (report-22/23).
+      var pageSaid = await pageRefusal();
+      if (!pageSaid && dismissed.pageSaid) pageSaid = dismissed.pageSaid;
       return { ok: true, clicked: result.clicked, action: want.action,
                answered: answered, dismissed: dismissed.closed,
                panel: dismissed.saved ? "saved"
                       : (dismissed.closed ? "cancelled" : ""),
+               pageSaid: pageSaid,
                dialogs: dialogTexts() };
     }
     return { ok: false, reason: "no continue or apply control in the editor" };
@@ -2866,10 +3015,13 @@ SCRIPT = r"""
     var said = await answerRowsDialog(before);
     if (!said) said = await answerRowsDialog(null);
     await sleep(400);
+    var pageSaid = await pageRefusal();
+    if (!pageSaid && dismissed.pageSaid) pageSaid = dismissed.pageSaid;
     return { ok: true, clicked: result.clicked, action: "update",
              answered: said || "", dismissed: dismissed.closed,
              panel: dismissed.saved ? "saved"
                     : (dismissed.closed ? "cancelled" : ""),
+             pageSaid: pageSaid,
              dialogs: dialogTexts() };
   }
   async function applyVariations() {
@@ -2891,7 +3043,8 @@ SCRIPT = r"""
     var result = safeClick(hits[0]);
     if (!result.ok) return result;
     await sleep(400);
-    return { ok: true, clicked: result.clicked, dialogs: dialogTexts() };
+    return { ok: true, clicked: result.clicked, dialogs: dialogTexts(),
+             pageSaid: await pageRefusal() };
   }
   function fieldInput(row, field) {
     var cell = cellFor(row, field);
@@ -3106,7 +3259,9 @@ SCRIPT = r"""
     toGrid: toGrid,
     updateVariations: updateVariations,
     answerRowsDialog: function (baseline) { return answerRowsDialog(baseline || null); },
-    gridDiagnosis: function (sample) { return gridDiagnosis(sample); },
+    gridDiagnosis: function (sample, name) { return gridDiagnosis(sample, name); },
+    pageRefusal: function () { return pageRefusal(); },
+    valueEvidence: valueEvidence,
     progressBadge: function (text) { return progressBadge(text || ""); },
     pressAttributeEdit: function () { return pressAttributeEdit(); },
     applyVariations: function () { return applyVariations(); },
@@ -3145,6 +3300,7 @@ def new_report(settings=None):
     return {"ok": False, "error": "", "browser": "", "template": template_url(settings),
             "attribute": ATTRIBUTE, "steps": [], "manual": [], "manual_omitted": 0,
             "counts": {"values": 0, "values_skipped": 0, "values_failed": 0,
+                       "values_listed": 0,
                        "fields": 0, "fields_wanted": 0, "fields_failed": 0,
                        "photos": 0, "photos_failed": 0},
             "snapshot": None, "log": ""}
@@ -3255,10 +3411,16 @@ def _grid_note(seen, opened, rebuild):
     refusal = squash(seen.get("error")) if isinstance(seen, dict) else ""
     if refusal:
         parts.append("page says: %s" % refusal[:220])
+    values = seen.get("values") if isinstance(seen, dict) else None
+    if isinstance(values, int):
+        parts.append("values listed: %d" % values)
     for label, answer in (("after Continue", opened), ("after Update", rebuild)):
         if isinstance(answer, dict) and "answered" in answer:
             said = squash(answer.get("answered"))
             parts.append("%s: %s" % (label, said or "nothing answered"))
+        if isinstance(answer, dict) and squash(answer.get("pageSaid")):
+            parts.append("%s the page said: %s"
+                         % (label, squash(answer.get("pageSaid"))[:200]))
     return " (%s)" % "; ".join(parts) if parts else ""
 
 
@@ -3503,12 +3665,19 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         cleared = int(answer.get("removed") or 0)
         kept = [squash(item) for item in (answer.get("kept") or [])
                 if squash(item)]
-        _step(report, "cleanup", True,
-              (("deleted %d value%s the template had"
-                % (cleared, "s" if cleared != 1 else ""))
-               + (", kept %d until the new cards are in" % len(kept)
-                  if kept else ""))
-              if cleared else "the attribute had no values to delete", say)
+        cleanup_detail = ((("deleted %d value%s the template had"
+                            % (cleared, "s" if cleared != 1 else ""))
+                           + (", kept %d until the new cards are in" % len(kept)
+                              if kept else ""))
+                          if cleared else "the attribute had no values to delete")
+        for note in (answer.get("notes") or []):
+            #  A refused door-Save is the first sentence the page
+            #  answered with (report-23: the toast died before any
+            #  later step looked) - it belongs in the step, not just
+            #  the trace.
+            if squash(note).startswith("the page said:"):
+                cleanup_detail += "; " + squash(note)[:220]
+        _step(report, "cleanup", True, cleanup_detail, say)
 
         def _enter(label):
             #  One card choice, one full attempt: page script first, then
@@ -3521,6 +3690,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             return answer
 
         present, refused, newly, skipped = [], [], 0, 0
+        listed_hits = []
         edit_pressed = False
         for number, row in enumerate(rows, 1):
             label = squash(row.get("label"))
@@ -3549,6 +3719,8 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                         answer = {"ok": False, "reason": squash(exc)}
             if answer.get("ok"):
                 present.append(label)
+                if answer.get("listed"):
+                    listed_hits.append(label)
                 if answer.get("skipped"):
                     skipped += 1
                 else:
@@ -3570,6 +3742,8 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     answer = {"ok": False, "reason": squash(exc)}
                 if answer.get("ok"):
                     present.append(label)
+                    if answer.get("listed"):
+                        listed_hits.append(label)
                     if answer.get("skipped"):
                         skipped += 1
                     else:
@@ -3582,10 +3756,15 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         report["counts"]["values"] = newly
         report["counts"]["values_skipped"] = skipped
         report["counts"]["values_failed"] = len(refused)
+        #  Only a value with its own delete control is provably in the
+        #  listing's list - the typeahead's echo has none (report-23:
+        #  forty "entered" answers the run could not tell apart).
+        report["counts"]["values_listed"] = len(listed_hits)
         values_ok = not refused
         _step(report, "values", values_ok,
-              "%d entered, %d already there, %d failed"
-              % (newly, skipped, len(refused)), say)
+              "%d entered, %d already there, %d failed; %d with their "
+              "delete control shown"
+              % (newly, skipped, len(refused), len(listed_hits)), say)
         if not present:
             raise CDPError("no card choices were entered - check the variations "
                            "dialog on screen and run Fill again")
@@ -3661,7 +3840,8 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         if not grid_ready:
             seen = {}
             try:
-                seen = ac("gridDiagnosis", sample, timeout=10.0) or {}
+                seen = ac("gridDiagnosis", sample, attribute,
+                          timeout=10.0) or {}
             except Exception:
                 seen = {}
             raise CDPError("the variation combinations did not appear on the page"
