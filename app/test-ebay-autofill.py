@@ -2896,6 +2896,45 @@ function assert(condition, what) {
   assert(noDlg && noDlg.ok === false,
          "no dialog is a refusal: " + JSON.stringify(noDlg));
 
+  //  The variation list's own row beats a box that merely mentions
+  //  the value (report-34: "Default photos" won every card in
+  //  log-33) - and the row's link IS the handle, pressed to select
+  //  the row the uploader frame serves.
+  const bigBox = document.createElement("div");
+  bigBox.innerHTML = "<h3>Add default photos</h3><a>Default photos</a>";
+  const vlist = document.createElement("ul");
+  vlist.id = "msku-photos_variations";
+  const vli = document.createElement("li");
+  const vname = "#1 The Champs (Frank Robinson / Hank Bauer / Brooks Robinson) 1967 O-Pee-Chee";
+  vli.innerHTML = "<a></a><b>(<span class=\\"pics-count\\">0</span>/12 photos)</b>";
+  vli.querySelector("a").textContent = vname.slice(0, 50);
+  vlist.appendChild(vli);
+  bigBox.appendChild(vlist);
+  document.getElementById("editor").appendChild(bigBox);
+  const vhandle = ac.photoHandleFor(vname);
+  assert(vhandle && vhandle.ok && vhandle.primary === true &&
+         document.querySelector(vhandle.selector) === vli.querySelector("a"),
+         "the variation row wins and its link is the handle: " +
+         JSON.stringify(vhandle).slice(0, 220));
+  assert(ac.variationPhotos(vname) === "0",
+         "the row's own counter is read: " +
+         JSON.stringify(ac.variationPhotos(vname)));
+  const idRowScan = ac.photoPanelScan();
+  assert(idRowScan && /"rows":1/.test(idRowScan) && /rowsHtml/.test(idRowScan),
+         "the scan counts the list by id and shows a row: " +
+         String(idRowScan).slice(0, 220));
+  //  The uploader frame has no editor fields - its scope must not
+  //  depend on them (report-34).
+  const picInfo = ac.picScan();
+  assert(picInfo && /"url"/.test(picInfo) && /"buttons"/.test(picInfo),
+         "the uploader scan reports: " + String(picInfo).slice(0, 90));
+  ac.init(Object.assign({}, cfg, { picMode: true }));
+  const picModeScan = ac.photoPanelScan();
+  assert(picModeScan && /"files"/.test(picModeScan),
+         "picMode scopes to the page: " + String(picModeScan).slice(0, 70));
+  ac.init(cfg);
+  bigBox.remove();
+
   //  The page keeps the combinations the template had until it is told to
   //  rebuild them from the values just entered (report-15): "Update
   //  variations" is that word, and the rebuilt grid answers gridReady.

@@ -812,8 +812,13 @@ class Session:
         #: Why the last attempt to enter that frame did not stick - the
         #: line the log needs when a run stops at "not found".
         self.enter_problem = ""
+        #: The photo uploader frame's world (report-34), once entered.
+        self.pic_context = None
 
-    def js(self, expression, timeout=40.0):
+    def js(self, expression, timeout=40.0, context=None):
+        if context is not None:
+            return self.conn.evaluate(expression, timeout=timeout,
+                                      context_id=int(context))
         if self.editor_context is not None:
             try:
                 return self.conn.evaluate(expression, timeout=timeout,
@@ -825,10 +830,10 @@ class Session:
                 self.editor_context = None
         return self.conn.evaluate(expression, timeout=timeout)
 
-    def ac(self, name, *args, timeout=45.0):
+    def ac(self, name, *args, timeout=45.0, context=None):
         """Call one function of the page script with JSON-encoded arguments."""
         call = "__ac.%s(%s)" % (name, ", ".join(json.dumps(arg) for arg in args))
-        return self.js(call, timeout=timeout)
+        return self.js(call, timeout=timeout, context=context)
 
     def press_top_save(self, timeout=6.0):
         """Press the listing form's bare Save - the click the seller
@@ -996,6 +1001,62 @@ class Session:
         self.editor_context = None
         return False
 
+    def pic_frame(self, frame_tree=None):
+        """The photo uploader frame the variation section builds (report-34).
+
+        The dropzone, "upload from computer" and "upload from the web"
+        live inside ``lstng/picupload`` - a frame of its own, same site
+        as the page, reachable through CDP like the editor's.
+        """
+        tree = frame_tree or self.conn.call("Page.getFrameTree", timeout=10.0)
+        frames = _walk_frames((tree or {}).get("frameTree") or {})
+        picked = None
+        for fid, url in frames[1:]:
+            if "picupload" not in url or "photos-default" in url:
+                continue
+            if "variations" in url:
+                return {"frameId": fid, "url": url}
+            if picked is None:
+                picked = {"frameId": fid, "url": url}
+        return picked
+
+    def enter_picupload(self):
+        """Put the page script in the uploader frame, and say so."""
+        if self.pic_context is not None:
+            try:
+                self.conn.evaluate("true", timeout=5.0,
+                                   context_id=self.pic_context)
+                return True
+            except CDPError:
+                self.pic_context = None
+        try:
+            picked = self.pic_frame()
+        except Exception:
+            picked = None
+        if not picked:
+            return False
+        try:
+            world = self.conn.call("Page.createIsolatedWorld",
+                                   {"frameId": picked["frameId"],
+                                    "worldName": "alexcollectpic"},
+                                   timeout=10.0)
+            context = (world or {}).get("executionContextId")
+        except Exception:
+            return False
+        if context is None:
+            return False
+        self.pic_context = int(context)
+        try:
+            self.js(SCRIPT, timeout=25.0, context=self.pic_context)
+            self.ac("init", {"allow": list(ALLOW_CLICK),
+                             "forbid": list(FORBIDDEN_CLICK),
+                             "inFrame": True, "picMode": True},
+                    context=self.pic_context)
+            return True
+        except CDPError:
+            self.pic_context = None
+            return False
+
     def insert_text(self, text):
         """Hand the browser text to type wherever the page has focus.
 
@@ -1019,16 +1080,18 @@ class Session:
                         "nativeVirtualKeyCode": 13},
                        timeout=10.0)
 
-    def node_id(self, selector, timeout=15.0):
+    def node_id(self, selector, timeout=15.0, context=None):
         """A reference CDP's file APIs accept, for a marked element.
 
         ``None`` when the script cannot see the element any more - the
         caller falls back to answering the page's own file chooser.
         """
         try:
-            return self.conn.evaluate_node("__ac.node(%s)" % json.dumps(selector),
-                                           timeout=timeout,
-                                           context_id=self.editor_context)
+            return self.conn.evaluate_node(
+                "__ac.node(%s)" % json.dumps(selector),
+                timeout=timeout,
+                context_id=(self.editor_context
+                            if context is None else int(context)))
         except CDPError:
             return None
 
@@ -1588,6 +1651,12 @@ SCRIPT = r"""
     //  A scope is only kept while it has fields to type into: the shell of
     //  a dialog whose form has not loaded yet is not the editor, and
     //  treating it as one is how a run ends up reporting an empty dialog.
+    //  The uploader frame is the exception (report-34): picMode says this
+    //  world IS the page - it has a dropzone, not editor fields.
+    if (cfg.picMode) {
+      state.scope = document;
+      return state.scope;
+    }
     if (state.scope && attached(state.scope) && textInputs(state.scope).length) {
       return state.scope;
     }
@@ -3496,7 +3565,9 @@ SCRIPT = r"""
       if (t.indexOf(wanted) === -1 &&
           (wanted.length <= 30 || t.indexOf(key) === -1)) continue;
       cands.push({ el: pool[i], len: t.length,
-                   exact: t.indexOf(wanted) !== -1 });
+                   exact: t.indexOf(wanted) !== -1,
+                   starts: t.indexOf(wanted) === 0 ||
+                           (wanted.length > 30 && t.indexOf(key) === 0) });
     }
     var named = /(upload|add|browse|choose|select|file|photo|picture|image)/i;
     var prepared = [];
@@ -3512,16 +3583,19 @@ SCRIPT = r"""
         if (named.test(nm)) namedHit = true;
       }
       prepared.push({ el: bx, len: cands[i].len, gridish: gridish,
-                      exact: cands[i].exact, named: namedHit, ctrls: cs });
+                      exact: cands[i].exact, starts: cands[i].starts,
+                      ctrls: cs });
     }
-    //  Report-31: the winner was a container whose text carried the
-    //  value but whose control did nothing when clicked. The row
-    //  with the Upload wording AND the value spelled out in full is
-    //  the option row; a bare grid row that merely mentions the SKU
-    //  has neither, and loses to it.
+    //  Report-34: the row that BEGINS with the value wins - the
+    //  variation list's own <li> (name cut at fifty, matched by the
+    //  thirty-char key) - over a big container that merely mentions
+    //  the value among "Default photos" wording, which won every
+    //  card in log-33. Grid rows last; shortest first.
     prepared.sort(function (a, b) {
-      var sa = (a.named ? 0 : 2) + (a.exact ? 0 : 1) + (a.gridish ? 4 : 0);
-      var sb = (b.named ? 0 : 2) + (b.exact ? 0 : 1) + (b.gridish ? 4 : 0);
+      var sa = (a.starts ? 0 : 4) + (a.exact ? 0 : 1) +
+               (a.gridish ? 8 : 0);
+      var sb = (b.starts ? 0 : 4) + (b.exact ? 0 : 1) +
+               (b.gridish ? 8 : 0);
       if (sa !== sb) return sa - sb;
       return a.len - b.len;
     });
@@ -3551,6 +3625,13 @@ SCRIPT = r"""
                      control: ohs(ctrls[c]), html: html };
           }
         }
+        //  The variation row's own link carries the value as its words
+        //  (report-34): pressing it selects the row - that IS the click
+        //  the seller describes.
+        if (ctrls.length) {
+          return { ok: true, kind: "button", selector: mark(ctrls[0]),
+                   control: ohs(ctrls[0]), html: html, primary: true };
+        }
       }
     }
     return { ok: false,
@@ -3571,9 +3652,25 @@ SCRIPT = r"""
     for (var i = 0; i < inputs.length; i++) {
       if (visible(inputs[i])) out.visibleFiles += 1;
     }
-    var body = squash(scopeEl().textContent || "");
-    var hits = body.match(/\(\d+\s*\/\s*\d+(?:\s*photos?)?\)/g);
-    out.rows = hits ? hits.length : 0;
+    var ul = all("#msku-photos_variations")[0];
+    if (ul) {
+      out.rows = ul.querySelectorAll("li").length;
+      try {
+        var li0 = ul.querySelector("li");
+        if (li0) out.rowsHtml = squash(li0.outerHTML).slice(0, 300);
+      } catch (e) { /* none */ }
+    } else {
+      var body = squash((document.documentElement ||
+                         document).textContent || "");
+      var hits = body.match(/\(\d+\s*\/\s*\d+(?:\s*photos?)?\)/g);
+      out.rows = hits ? hits.length : 0;
+    }
+    var sc = scopeEl();
+    out.scopeId = sc === document ? "document" :
+      squash(((sc.id ? "#" + sc.id : "") + " " +
+              (sc.className ? "." +
+               String(sc.className).split(/\s+/).join(".") : "") +
+              " " + (sc.tagName || ""))).slice(0, 60);
     var pool = all("button, [role='button'], a, label, input[type='button']",
                    scopeEl());
     for (i = 0; i < pool.length && out.controls.length < 25; i++) {
@@ -3721,6 +3818,52 @@ SCRIPT = r"""
     return { ok: filled > 0, filled: filled, done: done,
              html: squash(textOf(best)).slice(0, 300) };
   }
+  function picScan() {
+    //  What the uploader frame holds (report-34): the dropzone, the
+    //  computer path and "upload from the web" all live inside the
+    //  picupload iframe, not in the editor's document.
+    var out = { url: String(location.href || "").slice(0, 160),
+                files: 0, fileVis: 0, buttons: [], dialogs: [],
+                texts: [] };
+    var ins = all('input[type="file"]');
+    out.files = ins.length;
+    for (var i = 0; i < ins.length; i++) {
+      if (visible(ins[i])) out.fileVis += 1;
+    }
+    var pool = all("button, [role='button'], a, label, input[type='button']");
+    var seen = {};
+    for (i = 0; i < pool.length && out.buttons.length < 14; i++) {
+      var n = squash(nameOf(pool[i]));
+      if (n && n.length <= 40 && !seen[n]) { seen[n] = 1; out.buttons.push(n); }
+    }
+    var dlgs = all('[role="dialog"], .modal, [class*="modal"], [class*="dialog"]');
+    for (i = 0; i < dlgs.length && out.dialogs.length < 4; i++) {
+      var dt = squash(textOf(dlgs[i]));
+      if (dt) out.dialogs.push(dt.slice(0, 120));
+    }
+    var els = all("div, span, p, h1, h2, h3, h4");
+    for (i = 0; i < els.length && out.texts.length < 8; i++) {
+      var et = squash(textOf(els[i]));
+      if (et && et.length < 70 && /(upload|drop|browse|computer|from the web)/i
+          .test(et)) out.texts.push(et);
+    }
+    return JSON.stringify(out).slice(0, 1200);
+  }
+  function variationPhotos(wanted) {
+    //  The row's own counter - "(0/12 photos)" - the number the
+    //  uploader frame increments when photos land (report-34).
+    var ul = all("#msku-photos_variations")[0];
+    if (!ul) return "";
+    var key = squash(wanted).slice(0, 30);
+    var lis = all("li", ul);
+    for (var i = 0; i < lis.length; i++) {
+      if (squash(textOf(lis[i])).indexOf(key) !== -1) {
+        var c = lis[i].querySelector(".pics-count");
+        return squash(c ? textOf(c) : "");
+      }
+    }
+    return "";
+  }
   function photoSectionEvidence() {
     //  The section's own markup, once per run, into the trace
     //  (report-29: the dropdown was on Cards and the rows still were
@@ -3783,6 +3926,9 @@ SCRIPT = r"""
     for (i = 0; i < allInputs.length; i++) {
       if (visible(allInputs[i])) return mark(allInputs[i]);
     }
+    //  The uploader frame hides its input until it is asked (report-34):
+    //  a hidden input still answers DOM.setFileInputFiles.
+    if (allInputs.length) return mark(allInputs[0]);
     return "";
   }
   function clickSelector(selector) {
@@ -3916,6 +4062,8 @@ SCRIPT = r"""
     boxFor: boxFor,
     uploadFromWeb: uploadFromWeb,
     webImport: webImport,
+    picScan: picScan,
+    variationPhotos: variationPhotos,
     clickSelector: clickSelector,
     commit: commit,
     snapshot: snapshot,
@@ -4781,6 +4929,98 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                         except Exception:
                             return False
 
+                    def _counted(lbl):
+                        #  The row's own counter - "(0/12 photos)" - is
+                        #  what the uploader increments when photos land.
+                        for _wait in range(4):
+                            sleep(1.5)
+                            cnt = ""
+                            try:
+                                cnt = ac("variationPhotos", lbl,
+                                         timeout=10.0)
+                            except Exception:
+                                cnt = ""
+                            if (isinstance(cnt, str) and cnt.strip()
+                                    and cnt.strip() != "0"):
+                                trace.write("variation shows %s photos"
+                                            % cnt.strip())
+                                return True
+                        trace.write("the uploader never counted a photo")
+                        return False
+
+                    def _pic_upload(lbl, paths, urls):
+                        #  The uploader frame (report-34): the section
+                        #  builds an lstng/picupload iframe, and the
+                        #  dropzone, "upload from computer" and "upload
+                        #  from the web" all live inside it - a frame of
+                        #  its own, with our script's world in it.
+                        try:
+                            ok = session.enter_picupload()
+                        except Exception:
+                            ok = False
+                        if not ok:
+                            trace.write("picupload frame: not reached")
+                            return False
+                        ctx = getattr(session, "pic_context", None)
+                        try:
+                            scan = ac("picScan", timeout=15.0, context=ctx)
+                        except Exception:
+                            scan = ""
+                        if isinstance(scan, str) and scan:
+                            trace.write("picupload: %s" % scan)
+                        fin = ""
+                        try:
+                            fin = ac("anyFileInput", timeout=10.0,
+                                     context=ctx)
+                        except Exception:
+                            fin = ""
+                        if isinstance(fin, str) and fin:
+                            try:
+                                hand = session.node_id(fin, timeout=15.0,
+                                                       context=ctx)
+                            except Exception:
+                                hand = None
+                            if hand:
+                                try:
+                                    session.set_files(files=paths,
+                                                      object_id=hand)
+                                    trace.write(
+                                        "photos handed to the uploader "
+                                        "frame: %s" % _brief(paths))
+                                    if _counted(lbl):
+                                        return True
+                                except Exception:
+                                    pass
+                        websel = ""
+                        try:
+                            websel = ac("uploadFromWeb", timeout=10.0,
+                                        context=ctx)
+                        except Exception:
+                            websel = ""
+                        if not (isinstance(websel, str) and websel):
+                            trace.write("picupload: no file input and "
+                                        "no web control")
+                            return False
+                        try:
+                            ac("clickSelector", websel, timeout=15.0,
+                               context=ctx)
+                            trace.write("pic web pressed")
+                        except Exception:
+                            trace.write("pic web: nothing to press")
+                            return False
+                        sleep(1.0)
+                        wres = {}
+                        try:
+                            wres = ac("webImport", urls, timeout=25.0,
+                                      context=ctx)
+                        except Exception:
+                            wres = {}
+                        trace.write("pic web import: %s" % str(wres)[:400])
+                        if isinstance(wres, dict) and wres.get("ok"):
+                            if _counted(lbl):
+                                return True
+                        return False
+
                     def _chooser_attach(sel, how):
                         #  Click a control with the chooser window open
                         #  and hand it the files when it raises one
@@ -4880,8 +5120,28 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                     except Exception:
                                         attached = False
                                 else:
-                                    attached = _chooser_attach(hsel, "value")
-                                    if not attached:
+                                    if handle.get("primary"):
+                                        #  The variation's own row: its
+                                        #  name is cut at fifty in the
+                                        #  list, and pressing it selects
+                                        #  the row the uploader frame
+                                        #  serves - the click the seller
+                                        #  describes. The page's own
+                                        #  handler answers a plain click;
+                                        #  no chooser lives here.
+                                        try:
+                                            ac("clickSelector", hsel,
+                                               timeout=15.0)
+                                            trace.write(
+                                                "variation row pressed")
+                                        except Exception:
+                                            trace.write(
+                                                "variation row: nothing "
+                                                "to press")
+                                    else:
+                                        attached = _chooser_attach(
+                                            hsel, "value")
+                                    if not attached and not handle.get("primary"):
                                         #  The click may have opened the
                                         #  panel that carries the input
                                         #  (report-31: no chooser came).
@@ -4912,7 +5172,8 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                                     attached = True
                                             except Exception:
                                                 attached = False
-                                if not attached and not handle_scanned:
+                                if (not attached and not handle_scanned
+                                        and not handle.get("primary")):
                                     #  What the handle's click opened -
                                     #  a row menu, the photos area -
                                     #  before anything else touches it.
@@ -4983,6 +5244,12 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                             "web import ran but the "
                                             "cell still shows the "
                                             "default")
+                    if not attached:
+                        #  The uploader frame (report-34): the section
+                        #  builds an lstng/picupload iframe - the
+                        #  dropzone and both upload paths live there.
+                        urls = [u for i, u in wanted if i == index]
+                        attached = _pic_upload(label, paths, urls)
                     if not attached:
                         #  What the photo cell actually holds - the
                         #  control itself, for the next report.
