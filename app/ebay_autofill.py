@@ -3067,7 +3067,15 @@ SCRIPT = r"""
              pageSaid: pageSaid };
   }
   async function toGrid(sample) {
-    if (gridPresent(sample)) return { ok: true, strategy: "already open", action: "none" };
+    //  The TABLE being there is what stops this - never the sample's
+    //  own row (report-26: phases saved=86, after Continue=0). The
+    //  sample is a NEW value; its row can only exist once "Update
+    //  variations" rebuilds, so gating on it always failed and this
+    //  function fell through to its dialog-advance Continue - pressed
+    //  against a live eighty-six row table, which raised eBay's
+    //  Confirm / "I'll do it myself" interstitial and left zero rows.
+    //  Continue stays for a grid that is genuinely not there.
+    if (gridPresent(null)) return { ok: true, strategy: "already open", action: "none" };
     if (!ensureScope()) return { ok: false, reason: "the editor was not identified, so nothing was pressed" };
     var dismissed = await dismissStaleDialogs();
     var before = openDialogs();
@@ -4125,8 +4133,12 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     bits = []
                     if squash(state.get("refusal")):
                         bits.append("refusal: " + squash(state["refusal"]))
-                    if squash(state.get("variation")):
-                        bits.append(squash(state["variation"]))
+                    snip = squash(state.get("variation"))
+                    #  The top document's config JSON carries the word
+                    #  too (report-26: '"a11yCloseText":"Close"}},"msku"'):
+                    #  only a plain-text context belongs in the note.
+                    if snip and '"' not in snip and "{" not in snip:
+                        bits.append(snip)
                     if bits:
                         state_note = "; listing form: " + " | ".join(bits)[:300]
             except Exception:

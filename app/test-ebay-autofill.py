@@ -2627,6 +2627,23 @@ function assert(condition, what) {
   assert(ac.gridReady("Card One") === true, "the rebuilt grid is ready");
   updateBtn.remove();
 
+  //  The table with the template's rows is not a reason to press
+  //  Continue (report-26's phases: saved=86, after Continue=0). The
+  //  sample is a NEW value - its row can only exist after "Update
+  //  variations" rebuilds - so toGrid's gate always failed and its
+  //  dialog-advance Continue destroyed the live table instead, with
+  //  eBay's Confirm / "I'll do it myself" interstitial over the
+  //  wreckage. The table being there leaves the step alone.
+  let gridContinue = 0;
+  const countGridContinue = function () { gridContinue += 1; };
+  document.getElementById("continueBtn").addEventListener("click", countGridContinue);
+  result = await ac.toGrid("A Card Choice Not In The Grid Yet 1967 O-Pee-Chee");
+  assert(result.ok && result.action === "none",
+         "a live table is already open: " + JSON.stringify(result));
+  assert(gridContinue === 0,
+         "Continue is never pressed over a live table: " + gridContinue);
+  document.getElementById("continueBtn").removeEventListener("click", countGridContinue);
+
   //  Report-17: the page opens its rows question a beat AFTER the
   //  click, and the rebuild waited forever on a dialog one early look
   //  never saw. The answer is polled for - and a dialog already open
