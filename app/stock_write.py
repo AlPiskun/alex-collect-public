@@ -18,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-USER_AGENT = "AlexCollect/3.81"
+USER_AGENT = "AlexCollect/3.82"
 WC_PRODUCTS_PATH = "/wp-json/wc/v3/products"
 
 

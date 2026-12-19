@@ -3359,6 +3359,88 @@ SCRIPT = r"""
     try { html = el.outerHTML || ""; } catch (e) { html = ""; }
     return squash(html).slice(0, 400);
   }
+  function setPhotoSource(text) {
+    //  The editor's "Add variation photos" section (report-28: every
+    //  photo cell held a bare <img> of the template's photo - no
+    //  control at all - while this section's dropdown still said
+    //  "Use default photos"; the community flow: uncheck it, pick the
+    //  attribute, and each option gets a row that takes its own
+    //  pictures). Point it at the attribute - "Use default photos"
+    //  switches it back.
+    if (!ensureScope()) return { ok: false, reason: "no editor" };
+    var want = squash(text);
+    var sels = all("select", scopeEl());
+    var inventory = [];
+    for (var i = 0; i < sels.length; i++) {
+      var os = all("option", sels[i]);
+      var texts = [], hit = null;
+      for (var j = 0; j < os.length; j++) {
+        var t = squash(textOf(os[j]));
+        texts.push(t);
+        if (want && t.toLowerCase() === want.toLowerCase()) hit = os[j];
+      }
+      var marker = texts.some(function (t) {
+        return /^use default photos$/i.test(t);
+      });
+      if (texts.length) inventory.push(texts);
+      if (!marker || !hit) continue;
+      var to = squash(hit.value || textOf(hit));
+      if (squash(sels[i].value) === to) {
+        return { ok: true, strategy: "already on " + want, options: texts };
+      }
+      setNativeValue(sels[i], to);
+      return { ok: true, strategy: "selected " + want, options: texts };
+    }
+    //  The checkbox wording the community describes ("uncheck 'use
+    //  Default photos'"): toggle it when there is no dropdown.
+    var boxes = all("input[type=\"checkbox\"]", scopeEl());
+    for (i = 0; i < boxes.length; i++) {
+      var b = boxes[i], lab = "";
+      var id = b.getAttribute && b.getAttribute("id");
+      if (id) {
+        var l = all('label[for="' + id + '"]', scopeEl())[0];
+        if (l) lab = textOf(l);
+      }
+      if (!lab && b.closest) {
+        var pl = b.closest("label");
+        if (pl) lab = textOf(pl);
+      }
+      if (!lab) lab = squash(b.getAttribute && b.getAttribute("aria-label"));
+      if (!/^use default photos$/i.test(squash(lab))) continue;
+      if (b.checked) {
+        click(b);
+        return { ok: true, strategy: "unchecked 'Use default photos'" };
+      }
+      return { ok: true, strategy: "'Use default photos' is already off" };
+    }
+    var names = [];
+    var ctrls = all("button, [role='button'], a, label", scopeEl());
+    for (i = 0; i < ctrls.length && names.length < 20; i++) {
+      var n = squash(nameOf(ctrls[i]));
+      if (n && /(photo|upload)/i.test(n)) names.push(n);
+    }
+    return { ok: false,
+             reason: "no control with 'Use default photos'; selects: " +
+                     JSON.stringify(inventory).slice(0, 240) +
+                     "; photo controls: " + JSON.stringify(names).slice(0, 200) };
+  }
+  function photoInputNear(wanted) {
+    //  Once the section is on the attribute, each option carries its
+    //  own row and file input (often hidden behind its Upload button)
+    //  - a direct hand, no chooser needed (report-28).
+    wanted = squash(wanted);
+    if (!wanted) return "";
+    var pool = all("tr, [role='row'], li, dd", scopeEl());
+    var best = null, bestLen = Infinity;
+    for (var i = 0; i < pool.length; i++) {
+      var t = squash(textOf(pool[i]));
+      if (t.indexOf(wanted) === -1) continue;
+      var inputs = all('input[type="file"]', pool[i]);
+      if (!inputs.length) continue;
+      if (t.length < bestLen) { best = inputs[0]; bestLen = t.length; }
+    }
+    return best ? mark(best) : "";
+  }
   function anyFileInput() {
     var dialogs = all('[role="dialog"], .modal, [class*="modal"]');
     for (var i = 0; i < dialogs.length; i++) {
@@ -3487,6 +3569,8 @@ SCRIPT = r"""
     anyFileInput: anyFileInput,
     uploadButton: uploadButton,
     photoEvidence: photoEvidence,
+    setPhotoSource: setPhotoSource,
+    photoInputNear: photoInputNear,
     clickSelector: clickSelector,
     commit: commit,
     snapshot: snapshot,
@@ -4237,6 +4321,27 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                 files, problems = fetch_photos(wanted, folder, progress=say, get=get)
                 for problem in problems:
                     _manual(report, "Photo could not be downloaded: %s" % problem)
+                #  The grid's photo cells are a bare <img> of the
+                #  template's photo while the "Add variation photos"
+                #  section still says "Use default photos" (report-28:
+                #  no control in the cell at all). Point it at the
+                #  attribute first - and put it back below if not one
+                #  photo lands, so the listing never ends worse.
+                pick = {}
+                try:
+                    pick = ac("setPhotoSource", attribute, timeout=15.0) or {}
+                except Exception:
+                    pick = {}
+                picked = isinstance(pick, dict) and bool(pick.get("ok"))
+                if picked:
+                    trace.write("photo section on %s (%s)"
+                                % (attribute,
+                                   squash(pick.get("strategy") or "")))
+                    sleep(0.8)
+                else:
+                    trace.write("photo section: %s" % squash(
+                        (pick.get("reason") if isinstance(pick, dict)
+                         else "") or "not found"))
                 for index in sorted(files):
                     paths = files[index]
                     label = squash(rows[index].get("label"))
@@ -4253,6 +4358,25 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                 attached = True
                     except Exception:
                         attached = False
+                    if not attached:
+                        #  The option's own row, once the section is on
+                        #  the attribute: its file input takes the hand
+                        #  directly, no chooser involved.
+                        try:
+                            near = ac("photoInputNear", label, timeout=15.0)
+                        except Exception:
+                            near = ""
+                        if isinstance(near, str) and near:
+                            try:
+                                handle = session.node_id(near)
+                                if handle:
+                                    session.set_files(files=paths,
+                                                      object_id=handle)
+                                    trace.write("photos handed to the "
+                                                "option's own input")
+                                    attached = True
+                            except Exception:
+                                attached = False
                     if not attached:
                         #  Two ways in, in the order a person would try
                         #  them (report-27: 0 of 80 - the row's control
@@ -4311,6 +4435,17 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                         for url in [u for i, u in wanted if i == index]:
                             _manual(report, "Photo for %s: upload it yourself (%s)"
                                     % (label, url))
+                if picked and report["counts"]["photos"] == 0:
+                    #  Not one landed - put the defaults back so the
+                    #  saved listing is never photo-less because of us.
+                    try:
+                        back = ac("setPhotoSource", "Use default photos",
+                                  timeout=10.0)
+                        if isinstance(back, dict) and back.get("ok"):
+                            trace.write("default photos restored - not one "
+                                        "landed")
+                    except Exception:
+                        pass
             _step(report, "photos", report["counts"]["photos_failed"] == 0,
                   "%d attached, %d left for you" % (report["counts"]["photos"],
                                                     report["counts"]["photos_failed"]), say)

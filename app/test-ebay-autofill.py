@@ -2678,6 +2678,41 @@ function assert(condition, what) {
   assert(/<td|<tr/i.test(evidence) && evidence.length > 10,
          "the photo cell is captured: " + evidence.slice(0, 60));
 
+  //  Report-28: every photo cell held a bare <img> of the template's
+  //  photo - no control at all - while the "Add variation photos"
+  //  section still said "Use default photos". The switch points it
+  //  at the attribute; without the section the miss says what there
+  //  is, so the next report shows the real control.
+  let source = ac.setPhotoSource("Cards");
+  assert(source && source.ok === false && /selects/i.test(source.reason || ""),
+         "without the section, the miss lists the selects: " +
+         JSON.stringify(source));
+  const photoSection = document.createElement("div");
+  const photoSelect = document.createElement("select");
+  photoSelect.id = "photoAttr";
+  ["Use default photos", "Cards", "Customized"].forEach(function (opt) {
+    const option = document.createElement("option");
+    option.textContent = opt;
+    photoSelect.appendChild(option);
+  });
+  photoSection.appendChild(photoSelect);
+  document.getElementById("editor").appendChild(photoSection);
+  source = ac.setPhotoSource("Cards");
+  assert(source.ok && photoSelect.value === "Cards",
+         "the section points at the attribute: " + JSON.stringify(source));
+  source = ac.setPhotoSource("Use default photos");
+  assert(source.ok && photoSelect.value === "Use default photos",
+         "and back to the default: " + JSON.stringify(source));
+  photoSection.remove();
+
+  //  The option's own row, once the section is on the attribute,
+  //  carries a file input - a direct hand, no chooser involved.
+  const near = ac.photoInputNear("Card One");
+  assert(/^\[data-ac-mark=/.test(near),
+         "the option row's file input is found: " + near);
+  assert(ac.photoInputNear("No Such Option On This Page 1967") === "",
+         "no phantom input for a value that is not there");
+
   //  The page keeps the combinations the template had until it is told to
   //  rebuild them from the values just entered (report-15): "Update
   //  variations" is that word, and the rebuilt grid answers gridReady.
