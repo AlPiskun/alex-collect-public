@@ -2687,29 +2687,49 @@ SCRIPT = r"""
     //  The add-attribute panel this run opens to reach the values can
     //  outlive its Cancel (report-19: it was still on the page when the
     //  combinations gave up, and nothing rebuilds underneath an editing
-    //  panel). Close any that is showing - raw on its own Cancel, the
-    //  exact match inside the panel being the authorization - and leave
-    //  the rows question alone: that dialog is the one still to answer.
+    //  panel). It is *saved*, not cancelled, before Continue: the panel
+    //  holds this run's deletions and the forty card choices, Cancel
+    //  throws them away, and the listing keeps answering "Add variation
+    //  attribute" with zero rows (report-21 - the seller's own flow ends
+    //  "+Add, popup, type, save"). Save is the last save-worded control
+    //  in the panel - the footer's; Cancel is the fallback for a panel
+    //  with nothing to save, raw on its own button, the exact match
+    //  inside the panel being the authorization. The rows question is
+    //  left alone: that dialog is the one still to answer.
     if (!ensureScope()) return { ok: false, reason: "the editor was not identified" };
     var panelWords = /add variation attribute|add your own attribute/i;
     var rowsWords = /add rows automatically|update automatically/i;
-    var closed = 0, panels = [];
+    var closed = 0, saved = 0, panels = [];
     var dlgs = openDialogs();
     for (var d = 0; d < dlgs.length; d++) {
       var text = textOf(dlgs[d]);
       if (!panelWords.test(text) || rowsWords.test(text)) continue;
       panels.push(squash(text).slice(0, 120));
-      var cancels = all("button, [role='button']", dlgs[d]);
-      for (var c = 0; c < cancels.length; c++) {
-        if (!enabled(cancels[c])) continue;
-        if (/^cancel$/i.test(squash(nameOf(cancels[c])))) {
-          try { cancels[c].click(); closed += 1; } catch (e) { /* reported below */ }
+      var buttons = all("button, [role='button']", dlgs[d]);
+      var pick = null;
+      for (var c = 0; c < buttons.length; c++) {
+        if (!enabled(buttons[c])) continue;
+        var words = squash(nameOf(buttons[c]));
+        if (/^save\b/i.test(words) && allowed(words)) pick = buttons[c];
+      }
+      if (pick) {
+        var hit = safeClick(pick);
+        if (hit.ok) {
+          closed += 1;
+          saved += 1;
+          continue;
+        }
+      }
+      for (var k = 0; k < buttons.length; k++) {
+        if (!enabled(buttons[k])) continue;
+        if (/^cancel$/i.test(squash(nameOf(buttons[k])))) {
+          try { buttons[k].click(); closed += 1; } catch (e) { /* reported below */ }
           break;
         }
       }
     }
     if (closed) await sleep(400);
-    return { ok: true, closed: closed, panels: panels };
+    return { ok: true, closed: closed, saved: saved, panels: panels };
   }
   async function toGrid(sample) {
     if (gridPresent(sample)) return { ok: true, strategy: "already open", action: "none" };
@@ -2749,6 +2769,8 @@ SCRIPT = r"""
       }
       return { ok: true, clicked: result.clicked, action: want.action,
                answered: answered, dismissed: dismissed.closed,
+               panel: dismissed.saved ? "saved"
+                      : (dismissed.closed ? "cancelled" : ""),
                dialogs: dialogTexts() };
     }
     return { ok: false, reason: "no continue or apply control in the editor" };
@@ -2779,6 +2801,8 @@ SCRIPT = r"""
     await sleep(400);
     return { ok: true, clicked: result.clicked, action: "update",
              answered: said || "", dismissed: dismissed.closed,
+             panel: dismissed.saved ? "saved"
+                    : (dismissed.closed ? "cancelled" : ""),
              dialogs: dialogTexts() };
   }
   async function applyVariations() {
@@ -3158,6 +3182,9 @@ def _grid_note(seen, opened, rebuild):
         parts.append("open dialogs: " + " | ".join(dialogs)[:300])
     elif seen.get("ok") is not False:
         parts.append("no dialog open")
+    panel = squash(opened.get("panel")) if isinstance(opened, dict) else ""
+    if panel:
+        parts.append("panel: %s" % panel)
     for label, answer in (("after Continue", opened), ("after Update", rebuild)):
         if isinstance(answer, dict) and "answered" in answer:
             said = squash(answer.get("answered"))
