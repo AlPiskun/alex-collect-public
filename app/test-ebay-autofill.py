@@ -2839,6 +2839,63 @@ function assert(condition, what) {
   assert(noBox === null,
          "no box for a control that is not there: " + JSON.stringify(noBox));
 
+  //  The manual flow (report-33): "upload from the web" opens the
+  //  Import from web dialog - URL 1, Add additional, Done - and the
+  //  URLs are typed straight in. No chooser, no explorer.
+  const webBtn = document.createElement("button");
+  webBtn.type = "button";
+  webBtn.textContent = "Upload from the web";
+  document.getElementById("editor").appendChild(webBtn);
+  const webSel = ac.uploadFromWeb();
+  assert(webSel && document.querySelector(webSel) === webBtn,
+         "upload from the web is found: " + JSON.stringify(webSel));
+  const dlg = document.createElement("div");
+  dlg.setAttribute("role", "dialog");
+  const dlgTitle = document.createElement("strong");
+  dlgTitle.textContent = "Import from web";
+  const dlgNote = document.createElement("p");
+  dlgNote.textContent = "Only certain photo formats can be imported from web. Enter the URL for photos you have permission to use.";
+  const dlgLab = document.createElement("label");
+  dlgLab.textContent = "URL 1";
+  const dlgIn = document.createElement("input");
+  dlgIn.type = "text";
+  const dlgAdd = document.createElement("button");
+  dlgAdd.type = "button";
+  dlgAdd.textContent = "Add additional";
+  const dlgDone = document.createElement("button");
+  dlgDone.type = "button";
+  dlgDone.textContent = "Done";
+  let dlgAdded = 0;
+  dlgAdd.addEventListener("click", function () {
+    dlgAdded += 1;
+    const more = document.createElement("input");
+    more.type = "text";
+    dlg.appendChild(more);
+  });
+  let dlgDonePressed = 0;
+  dlgDone.addEventListener("click", function () { dlgDonePressed += 1; });
+  dlg.appendChild(dlgTitle);
+  dlg.appendChild(dlgNote);
+  dlg.appendChild(dlgLab);
+  dlg.appendChild(dlgIn);
+  dlg.appendChild(dlgAdd);
+  dlg.appendChild(dlgDone);
+  document.getElementById("editor").appendChild(dlg);
+  const wres = ac.webImport(["https://example.test/a.webp",
+                             "https://example.test/b.webp"]);
+  assert(wres && wres.ok && wres.filled === 2 && wres.done === true &&
+         dlgIn.value === "https://example.test/a.webp" &&
+         dlgAdded === 1 && dlgDonePressed === 1,
+         "the dialog takes both urls and Done: " + JSON.stringify(wres));
+  dlg.remove();
+  webBtn.remove();
+  const noWeb = ac.uploadFromWeb();
+  assert(noWeb === "",
+         "no web control when none is there: " + JSON.stringify(noWeb));
+  const noDlg = ac.webImport(["https://example.test/c.webp"]);
+  assert(noDlg && noDlg.ok === false,
+         "no dialog is a refusal: " + JSON.stringify(noDlg));
+
   //  The page keeps the combinations the template had until it is told to
   //  rebuild them from the values just entered (report-15): "Update
   //  variations" is that word, and the rebuilt grid answers gridReady.
