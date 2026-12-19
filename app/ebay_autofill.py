@@ -1071,6 +1071,18 @@ class Session:
                         "button": "left", "clickCount": 1}):
             self.conn.call("Input.dispatchMouseEvent", params, timeout=10.0)
 
+    _KEYS = {"ArrowUp": 38, "ArrowDown": 40, "Enter": 13}
+
+    def press_key(self, key):
+        """A trusted key press - the browser fires the event itself."""
+        vk = self._KEYS.get(key, 0)
+        base = {"key": key, "code": key,
+                "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
+        self.conn.call("Input.dispatchKeyEvent",
+                       dict(base, type="rawKeyDown"), timeout=10.0)
+        self.conn.call("Input.dispatchKeyEvent",
+                       dict(base, type="keyUp"), timeout=10.0)
+
     def wait_chooser(self, timeout=6.0):
         """The file chooser's target node, or ``None`` when none opened."""
         params = self.conn.wait_event("Page.fileChooserOpened", timeout=timeout)
@@ -3560,7 +3572,7 @@ SCRIPT = r"""
       if (visible(inputs[i])) out.visibleFiles += 1;
     }
     var body = squash(scopeEl().textContent || "");
-    var hits = body.match(/\(\d+\/\d+ photos?\)/g);
+    var hits = body.match(/\(\d+\s*\/\s*\d+(?:\s*photos?)?\)/g);
     out.rows = hits ? hits.length : 0;
     var pool = all("button, [role='button'], a, label, input[type='button']",
                    scopeEl());
@@ -3615,19 +3627,99 @@ SCRIPT = r"""
       } catch (e) { /* none */ }
     }
     var r = el.getBoundingClientRect();
-    var x = r.left, y = r.top, safe = window === window.top;
+    var x = r.left, y = r.top;
     try {
+      //  A same-origin frame on the main target: the rect is the
+      //  frame's, CDP's viewport is the page's - climb to match.
+      //  A cross-origin frame (no frameElement) is its OWN target
+      //  here: evaluate reached this context through this target's
+      //  connection, so Input dispatches into the same viewport
+      //  the rect is in, and no climb is wanted.
       var f = window.frameElement, guard = 0;
       while (f && guard < 6) {
         var fr = f.getBoundingClientRect();
         x += fr.left; y += fr.top;
         f = f.frameElement; guard += 1;
       }
-      if (window.frameElement) safe = true;
-    } catch (e) { safe = false; }
+    } catch (e) { /* the rect stands */ }
+    //  Always safe (report-33: safe:false silenced every trusted
+    //  click - the script reached THIS window through THIS target,
+    //  so the point is this target's own viewport).
     return { x: Math.round(x), y: Math.round(y),
              w: Math.round(r.width), h: Math.round(r.height),
-             safe: !!safe };
+             safe: true };
+  }
+  function uploadFromWeb() {
+    //  The manual flow (report-33): click the variation, then
+    //  "upload from the web" opens the Import from web dialog -
+    //  URL 1, Add additional, Done. The URLs are ours, so this
+    //  path needs no file chooser and no explorer at all.
+    if (!ensureScope()) return "";
+    var pool = all("button, [role='button'], a, label, span, div",
+                   scopeEl());
+    for (var i = 0; i < pool.length; i++) {
+      var n = squash(nameOf(pool[i])) || squash(textOf(pool[i]));
+      if (!n || n.length > 60) continue;
+      if (/upload.{0,20}web|import from web|from the web/i.test(n)) {
+        return mark(pool[i]);
+      }
+    }
+    return "";
+  }
+  function webImport(urls) {
+    //  The Import from web dialog, filled by hand (report-33):
+    //  "Enter the URL for photos you have permission to use." -
+    //  URL 1, Add additional for the second, Done to import.
+    if (!ensureScope() || !urls || !urls.length) {
+      return { ok: false, reason: "no urls" };
+    }
+    var roots = all("div, section, aside, [role='dialog']", scopeEl());
+    var best = null, bestLen = 0;
+    for (var i = 0; i < roots.length; i++) {
+      var tx = squash(textOf(roots[i]));
+      if (tx.indexOf("Import from web") === -1) continue;
+      if (tx.length > 4000) continue;
+      if (!best || tx.length < bestLen) { best = roots[i]; bestLen = tx.length; }
+    }
+    if (!best) return { ok: false, reason: "no Import from web dialog" };
+    function inputs() {
+      return all("input", best).filter(function (el) {
+        if (!enabled(el)) return false;
+        var t = squash(el.type || "text").toLowerCase();
+        return t === "text" || t === "url" || t === "" || t === "search";
+      });
+    }
+    function named(re) {
+      var cs = all("button, [role='button'], a, label", best);
+      for (var j = 0; j < cs.length; j++) {
+        if (re.test(squash(nameOf(cs[j])) || squash(textOf(cs[j])))) {
+          return cs[j];
+        }
+      }
+      return null;
+    }
+    var filled = 0, done = false;
+    for (var u = 0; u < urls.length; u++) {
+      var ins = inputs(), target = null;
+      for (var k = 0; k < ins.length; k++) {
+        if (!squash(ins[k].value)) { target = ins[k]; break; }
+      }
+      if (!target && u > 0) {
+        var add = named(/^add additional$/i);
+        if (add) {
+          click(add);
+          ins = inputs();
+          target = ins[ins.length - 1] || null;
+        }
+      }
+      if (!target && ins.length) target = ins[Math.min(u, ins.length - 1)];
+      if (!target) break;
+      if (setNativeValue(target, String(urls[u]))) filled += 1;
+    }
+    var doneBtn = named(/^done$/i);
+    if (doneBtn) { click(doneBtn); done = true; }
+    return { ok: filled > 0, filled: filled, done: done,
+             html: squash(textOf(best)).slice(0, 300) };
   }
   function photoSectionEvidence() {
     //  The section's own markup, once per run, into the trace
@@ -3647,15 +3739,29 @@ SCRIPT = r"""
       //  select, never under it). Climb while the parent is still
       //  section-sized; past that, take a window centred on the
       //  select so the rows land without swallowing the editor.
-      var root = sels[i];
+      //  Scroll it into view first: a list built only when seen
+      //  (IntersectionObserver) never renders for a script that
+      //  never scrolls. And capture the container that holds the
+      //  select's SIBLINGS - the list lands beside the select's
+      //  own box, which the old climb missed (report-33: the
+      //  capture stopped at span+select while the list, if built,
+      //  would sit next to it).
+      try {
+        if (sels[i].scrollIntoView) {
+          try { sels[i].scrollIntoView({ block: "center" }); }
+          catch (e0) { sels[i].scrollIntoView(); }
+        }
+      } catch (e) { /* none */ }
+      var root = sels[i], wide = null;
       for (var up = 0; up < 4 && root.parentElement; up++) {
         var ph = "";
         try { ph = root.parentElement.outerHTML || ""; } catch (e) { break; }
-        if (!ph || ph.length > 3000) break;
+        if (!ph) break;
+        if (ph.length > 3000) { wide = root.parentElement; break; }
         root = root.parentElement;
       }
-      var h = "";
-      try { h = root.outerHTML || ""; } catch (e) { h = ""; }
+      var from = wide || root, h = "";
+      try { h = from.outerHTML || ""; } catch (e) { h = ""; }
       if (h.length > 2000) {
         var at = h.indexOf("msku-photos_options");
         if (at < 0) at = h.indexOf("<select");
@@ -3663,7 +3769,7 @@ SCRIPT = r"""
         var start = at > 700 ? at - 700 : 0;
         h = h.slice(start, start + 2000);
       }
-      return squash(h);
+      return squash(h) + " [photos select=" + squash(sels[i].value) + "]";
     }
     return "";
   }
@@ -3808,6 +3914,8 @@ SCRIPT = r"""
     photoSectionEvidence: photoSectionEvidence,
     photoPanelScan: photoPanelScan,
     boxFor: boxFor,
+    uploadFromWeb: uploadFromWeb,
+    webImport: webImport,
     clickSelector: clickSelector,
     commit: commit,
     snapshot: snapshot,
@@ -4599,6 +4707,7 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     pick = {}
                 picked = isinstance(pick, dict) and bool(pick.get("ok"))
                 panel_scanned = False
+                handle_scanned = False
                 if picked:
                     trace.write("photo section on %s (%s)"
                                 % (attribute,
@@ -4607,6 +4716,30 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     #  built on the change, and the first capture
                     #  (report-31) came back before they rendered.
                     sleep(0.8)
+                    #  A NATIVE change is what builds the section's
+                    #  list (report-33: rows:0 - the DOM said Cards,
+                    #  the list never came). A real mouse focuses the
+                    #  select and the arrow keys walk it up and back
+                    #  down, so the browser fires the change itself.
+                    try:
+                        geo = ac("boxFor", "#msku-photos_options",
+                                 timeout=10.0)
+                    except Exception:
+                        geo = None
+                    if (isinstance(geo, dict) and geo.get("w", 0) > 0):
+                        try:
+                            session.click_at(
+                                geo["x"] + geo["w"] / 2.0,
+                                geo["y"] + geo["h"] / 2.0)
+                            session.press_key("ArrowUp")
+                            session.press_key("ArrowDown")
+                            session.press_key("Enter")
+                            trace.write("select driven with a real mouse "
+                                        "and arrow keys")
+                        except Exception:
+                            trace.write("native select drive failed - "
+                                        "the scripted change stands")
+                        sleep(0.8)
                     try:
                         sec = ac("photoSectionEvidence", timeout=10.0)
                     except Exception:
@@ -4622,6 +4755,32 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                     label = squash(rows[index].get("label"))
                     say("Photos for %s" % label)
                     attached = False
+                    def _press(sel, how):
+                        #  A click that owes the page nothing - no
+                        #  chooser wait - trusted where the target
+                        #  allows it (report-33).
+                        trace.write("press %s: %s" % (how, sel))
+                        try:
+                            geo = ac("boxFor", sel, timeout=10.0)
+                        except Exception:
+                            geo = None
+                        if (isinstance(geo, dict)
+                                and geo.get("w", 0) > 0
+                                and geo.get("h", 0) > 0):
+                            try:
+                                session.click_at(
+                                    geo["x"] + geo["w"] / 2.0,
+                                    geo["y"] + geo["h"] / 2.0)
+                                return True
+                            except Exception:
+                                pass
+                        try:
+                            r = ac("clickSelector", sel, timeout=15.0)
+                            return (isinstance(r, dict)
+                                    and r.get("ok") is True)
+                        except Exception:
+                            return False
+
                     def _chooser_attach(sel, how):
                         #  Click a control with the chooser window open
                         #  and hand it the files when it raises one
@@ -4753,6 +4912,19 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                                                     attached = True
                                             except Exception:
                                                 attached = False
+                                if not attached and not handle_scanned:
+                                    #  What the handle's click opened -
+                                    #  a row menu, the photos area -
+                                    #  before anything else touches it.
+                                    handle_scanned = True
+                                    try:
+                                        hscan = ac("photoPanelScan",
+                                                   timeout=10.0)
+                                    except Exception:
+                                        hscan = ""
+                                    if isinstance(hscan, str) and hscan:
+                                        trace.write("after handle: %s"
+                                                    % hscan)
                     if not attached:
                         #  Then the row's own photo control, and the
                         #  toolbar's "Upload from computer" if the row's
@@ -4769,6 +4941,48 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                             if not isinstance(button, str) or not button:
                                 continue
                             attached = _chooser_attach(button, attempt)
+                    if not attached:
+                        #  The manual flow (report-33): click the
+                        #  variation, then "upload from the web"
+                        #  opens Import from web - URL 1, Add
+                        #  additional, Done. The URLs are ours; no
+                        #  chooser, no explorer.
+                        try:
+                            websel = ac("uploadFromWeb", timeout=10.0)
+                        except Exception:
+                            websel = ""
+                        if isinstance(websel, str) and websel:
+                            trace.write("upload from the web: %s" % websel)
+                            urls = [u for i, u in wanted if i == index]
+                            if _press(websel, "web"):
+                                sleep(1.0)
+                                try:
+                                    wres = ac("webImport", urls,
+                                              timeout=25.0)
+                                except Exception:
+                                    wres = {}
+                                trace.write("web import: %s" %
+                                            str(wres)[:400])
+                                if (isinstance(wres, dict)
+                                        and wres.get("ok")):
+                                    sleep(1.5)
+                                    try:
+                                        ev2 = ac("photoEvidence", label,
+                                                 timeout=10.0)
+                                    except Exception:
+                                        ev2 = ""
+                                    if (isinstance(ev2, str) and ev2
+                                            and "set_id=880000500F"
+                                            not in ev2):
+                                        attached = True
+                                        trace.write(
+                                            "photos imported from "
+                                            "the web")
+                                    else:
+                                        trace.write(
+                                            "web import ran but the "
+                                            "cell still shows the "
+                                            "default")
                     if not attached:
                         #  What the photo cell actually holds - the
                         #  control itself, for the next report.
