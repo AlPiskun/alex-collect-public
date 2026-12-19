@@ -2752,6 +2752,9 @@ function assert(condition, what) {
   const handle = ac.photoHandleFor("Card One");
   assert(handle && handle.ok === true && handle.kind === "input",
          "the row's file input is a direct hand: " + JSON.stringify(handle));
+  assert(handle.html && handle.html.length > 10,
+         "the handle carries the container's own markup: " +
+         (handle.html || "").slice(0, 60));
   const optRow = document.createElement("div");
   optRow.textContent = "Card Two (0/12 photos) ";
   const optUpload = document.createElement("button");
@@ -2769,6 +2772,30 @@ function assert(condition, what) {
   assert(noHandle && noHandle.ok === false,
          "no handle for a value that is not there: " +
          JSON.stringify(noHandle));
+
+  //  The section shows the value cut short - report-31: every name
+  //  over fifty characters missed while the row sat right there.
+  //  The first thirty characters carry the card number, so they
+  //  still find it.
+  const cutLongName = "#1 The Champs (Frank Robinson / Hank Bauer / Brooks Robinson) 1967 O-Pee-Chee";
+  const cutRow = document.createElement("div");
+  cutRow.textContent = cutLongName.slice(0, 50) + " (0/12 photos) ";
+  const cutUpload = document.createElement("button");
+  cutUpload.type = "button";
+  cutUpload.textContent = "Upload from computer";
+  cutRow.appendChild(cutUpload);
+  document.getElementById("editor").appendChild(cutRow);
+  const cutHandle = ac.photoHandleFor(cutLongName);
+  assert(cutHandle && cutHandle.ok &&
+         document.querySelector(cutHandle.selector) === cutUpload,
+         "the cut name still finds its row: " + JSON.stringify(cutHandle));
+  cutRow.remove();
+
+  //  What a dead click left behind, once per run, for the trace.
+  const panelScan = ac.photoPanelScan();
+  assert(panelScan && /"files"/.test(panelScan),
+         "the panel scan reports what is on the page: " +
+         String(panelScan).slice(0, 80));
 
   //  The page keeps the combinations the template had until it is told to
   //  rebuild them from the values just entered (report-15): "Update
