@@ -830,6 +830,27 @@ class Session:
         call = "__ac.%s(%s)" % (name, ", ".join(json.dumps(arg) for arg in args))
         return self.js(call, timeout=timeout)
 
+    def page_refusal_top(self, timeout=6.0):
+        """eBay's refusal sentence on the TOP document.
+
+        The editor is served in an embedded frame (bulkedit.ebay.ca);
+        the listing form outside it draws its own toast, which the
+        frame's script cannot read across the origin - CDP can, through
+        the target's default context (the main frame's). Returns ""
+        when the page says nothing usable.
+        """
+        expression = (
+            "(function () { try {"
+            " if (!document.body) return '';"
+            " var m = (document.body.textContent || '').match("
+            "/variations are not available[^]{0,8}because[^]{0,200}/i);"
+            " return m ? String(m[0]).slice(0, 220) : '';"
+            " } catch (error) { return ''; } })()")
+        try:
+            return squash(self.conn.evaluate(expression, timeout=timeout) or "")
+        except CDPError:
+            return ""
+
     def ensure_script(self):
         """Put the page script on the page and configure it.
 
@@ -2344,6 +2365,32 @@ SCRIPT = r"""
     var notes = [];
     var openedDoor = false;
     var probe = optionRemoveButtons(name);
+    //  The seller's own first step comes before any door: the
+    //  section's Edit opens the values in place (report-16's flow:
+    //  Edit → editor → the x's on each card button). The door below
+    //  - pressing "+ Add", then typing the attribute's OWN name into
+    //  "Add your own attribute" and saving it - was found when Edit
+    //  was not yet part of the run (runs 13:33/14:02), and typing an
+    //  existing name into a create-box is exactly the kind of press
+    //  that can leave the listing's attribute half-attached
+    //  (report-24: forty values listed, zero rows).
+    if (!probe.buttons.length) {
+      var edited = await pressAttributeEdit();
+      if (edited.ok) {
+        notes.push("pressed the section's Edit");
+        for (var e1 = 0; e1 < 8 && !probe.buttons.length; e1++) {
+          await sleep(250);
+          probe = optionRemoveButtons(name);
+        }
+        if (probe.buttons.length) {
+          notes.push(probe.buttons.length +
+                     " delete controls appeared after Edit");
+        }
+      } else {
+        notes.push("no section Edit to press (" +
+                   squash(edited.reason || "") + ")");
+      }
+    }
     //  The controls can be behind the panel's own opener. The run
     //  presses "+ Add" - the words that showed all 44 of them on the
     //  live page (runs 13:33 and 14:02) - and looks again; the user
@@ -2869,7 +2916,7 @@ SCRIPT = r"""
     }
     return out;
   }
-  async function pageRefusal() {
+  async function pageRefusal(fast) {
     //  eBay answers a refused save with a toast or banner that lives
     //  only a few seconds (report-22/23: "Variations are not available
     //  because the original listing did not include them. To use
@@ -2879,8 +2926,12 @@ SCRIPT = r"""
     //  travels into the trace and the refusal line, and the run can
     //  say WHICH save was refused. The words may arrive split across
     //  elements, so a few characters are allowed between them.
+    //  ``fast`` is one look, no wait - for the grid-wait's per-second
+    //  ticks, where the poll window itself would eat the toast
+    //  (report-24: Continue's answer came back clean at +3s while the
+    //  panel reopened somewhere in the following fifteen).
     var pattern = /variations are not available[^]{0,8}because[^]{0,200}/i;
-    for (var t = 0; t < 8; t++) {
+    for (var t = 0; t < (fast ? 1 : 8); t++) {
       if (t) await sleep(400);
       try {
         if (!document.body) continue;
@@ -3260,7 +3311,7 @@ SCRIPT = r"""
     updateVariations: updateVariations,
     answerRowsDialog: function (baseline) { return answerRowsDialog(baseline || null); },
     gridDiagnosis: function (sample, name) { return gridDiagnosis(sample, name); },
-    pageRefusal: function () { return pageRefusal(); },
+    pageRefusal: function (fast) { return pageRefusal(!!fast); },
     valueEvidence: valueEvidence,
     progressBadge: function (text) { return progressBadge(text || ""); },
     pressAttributeEdit: function () { return pressAttributeEdit(); },
@@ -3500,6 +3551,38 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             trace.write("✗ install: %s" % squash(exc))
             raise
 
+    def _save_watch(where):
+        """One pass over BOTH documents for eBay's refusal sentence.
+
+        The editor's script reads only its own frame; the listing form
+        outside draws its own toast (report-24: the editor's window
+        came back clean at +3s while the panel reopened somewhere in
+        the following fifteen). Silent unless something is caught -
+        the grid wait ticks every second and the trace would drown.
+        """
+        said = ""
+        try:
+            answer = session.ac("pageRefusal", True, timeout=8.0)
+            #  Only the page's own sentence counts: a session that
+            #  answers anything else (a canned {"ok": True}) is not a
+            #  refusal.
+            if isinstance(answer, str):
+                said = squash(answer)
+        except Exception:
+            said = ""
+        if not said:
+            try:
+                said = squash(session.page_refusal_top() or "")
+            except Exception:
+                said = ""
+        if said:
+            trace.write("refusal at %s: %s" % (where, said))
+        return said
+
+    def _refused(where, said):
+        return CDPError("eBay refused the variations (%s) - the page said: %s"
+                        % (where, said))
+
     try:
         if session is None:
             url = report["template"]
@@ -3662,6 +3745,9 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
                            "(%s). Delete them in the editor yourself, then run "
                            "Fill again - the card choices were not entered."
                            % (attribute, answer.get("reason") or "no control found"))
+        caught = _save_watch("the attribute door")
+        if caught:
+            raise _refused("the attribute door", caught)
         cleared = int(answer.get("removed") or 0)
         kept = [squash(item) for item in (answer.get("kept") or [])
                 if squash(item)]
@@ -3695,6 +3781,10 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         for number, row in enumerate(rows, 1):
             label = squash(row.get("label"))
             say("Card choice %d of %d: %s" % (number, len(rows), label))
+            if number % 10 == 0:
+                caught = _save_watch("the values loop")
+                if caught:
+                    raise _refused("the values loop", caught)
             try:
                 answer = _enter(label)
             except Exception as exc:
@@ -3794,6 +3884,11 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         if not opened.get("ok"):
             raise CDPError("the variation combinations did not open (%s)"
                            % (opened.get("reason") or "no control found"))
+        caught = squash(opened.get("pageSaid") or "")
+        if not caught:
+            caught = _save_watch("Continue")
+        if caught:
+            raise _refused("Continue", caught)
         #  A dialog that was advanced with Apply or Done has already saved
         #  the variations: pressing Apply again at the end would be pressing
         #  a button that is no longer there.
@@ -3808,6 +3903,9 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             #  is what made the seller click Edit mid-run).
             for _attempt in range(15):
                 say("Waiting for the combinations table… %ds" % (_attempt + 1))
+                caught = _save_watch("the grid wait")
+                if caught:
+                    raise _refused("the grid wait", caught)
                 try:
                     if ac("gridReady", sample, timeout=15.0):
                         return True
@@ -3836,6 +3934,11 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
             rebuild = ac("updateVariations", sample, timeout=20.0) or {}
             if rebuild.get("ok"):
                 trace.write("asked the page to rebuild the combinations")
+                caught = squash(rebuild.get("pageSaid") or "")
+                if not caught:
+                    caught = _save_watch("Update variations")
+                if caught:
+                    raise _refused("Update variations", caught)
                 grid_ready = _grid_builds()
         if not grid_ready:
             seen = {}
