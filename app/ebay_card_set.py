@@ -15,14 +15,19 @@ from user_settings import normalize_web_url, read_woo_credentials
 
 
 def card(product):
+    sport = ebay_fill.sport_of(product)
     return {"id": product.get("id"), "label": ebay_fill.title_of(product),
             "sku": str(product.get("sku") or ""),
             "price": str(product.get("price") or ""),
             "quantity": ebay_fill.stock_left(product),
             "images": ebay_fill.images_of(product, 0),
-            "facts": {name: ebay_fill.attribute(product, name) for name in
-                      ("Player", "Card number", "Year", "Set", "Brand",
-                       "Condition", "Grade")},
+            "facts": dict(
+                {name: ebay_fill.attribute(product, name) for name in
+                 ("Player", "Card number", "Year", "Set", "Brand",
+                  "Condition", "Grade")},
+                #  The sport the shop files this product under - read
+                #  once, here, where the whole product is in hand (3.90).
+                Sport=sport.title() if sport else ""),
             "product_url": str(product.get("permalink") or "")}
 
 
@@ -392,8 +397,9 @@ def open_builder(parent, app, base, open_path):
                 'handoff) first - that is the page these card choices are typed into.',
                 parent=win); return
         rows = [dict(row) for row in state['rows']]
-        if not messagebox.askokcancel('Fill the eBay form',
-                                      ebay_autofill.describe(rows), parent=win):
+        if not messagebox.askokcancel(
+                'Fill the eBay form',
+                ebay_autofill.describe(rows, title=title.get()), parent=win):
             return
         fill_button.configure(state='disabled')
         progress.start(12)
@@ -401,7 +407,7 @@ def open_builder(parent, app, base, open_path):
         def work():
             try:
                 report = ebay_autofill.fill(
-                    rows, base, settings=app.settings,
+                    rows, base, settings=app.settings, title=title.get(),
                     progress=lambda line: messages.put(('progress', line)))
                 messages.put(('done', report, ''))
             except Exception as exc:      # fill() promises not to raise; belt and braces

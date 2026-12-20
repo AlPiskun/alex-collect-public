@@ -49,6 +49,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import card_words
 from browser_utils import browser_executable
 from process_utils import no_window_kwargs
 from user_settings import normalize_web_url
@@ -230,12 +231,20 @@ def photo_plan(rows, limit=PHOTO_LIMIT):
     return wanted
 
 
-def plan(rows, attribute=ATTRIBUTE, photos=True):
+def plan(rows, attribute=ATTRIBUTE, photos=True, title=""):
     """The work ``fill`` will do, as steps a person can read before starting."""
     rows = list(rows or [])
     many = "s" if len(rows) != 1 else ""
     steps = [
         {"name": "open", "detail": "open the template in a browser window Alex Collect can type into"},
+    ]
+    if squash(title):
+        steps.append({"name": "details",
+                      "detail": "set the listing title to %r, fill the item "
+                                "specifics this run shares, and update the "
+                                "description's count, year, brand and sport"
+                                % squash(title)[:60]})
+    steps += [
         {"name": "variations", "detail": "open Edit variations"},
         {"name": "attribute", "detail": "create the attribute %r (or use it "
                                         "if the listing already has it)" % attribute},
@@ -255,10 +264,66 @@ def plan(rows, attribute=ATTRIBUTE, photos=True):
     return steps
 
 
-def describe(rows, attribute=ATTRIBUTE, photos=True):
+def _common(values):
+    """The value most of ``values`` carry, "" when they share none."""
+    seen = {}
+    for value in values:
+        value = squash(value)
+        if value:
+            seen[value] = seen.get(value, 0) + 1
+    if not seen:
+        return ""
+    return max(sorted(seen), key=lambda key: seen[key])
+
+
+def set_facts(rows, settings=None):
+    """What the whole run shares, for the listing-level entries (3.90).
+
+    Year, Set and Brand come from the cards' own facts - every card in
+    one set carries them. Sport is the fact when the cards have one; a
+    label that NAMES a sport is believed, and a label that names none
+    is never guessed: the wordless default would be hockey, which is
+    wrong for a baseball set.
+    """
+    rows = list(rows or [])
+    settings = settings or {}
+
+    def common(key):
+        return _common([(row.get("facts") or {}).get(key) for row in rows])
+
+    year, set_name, brand = common("Year"), common("Set"), common("Brand")
+    sport = common("Sport")
+    if not sport:
+        for row in rows:
+            label = squash(row.get("label"))
+            if card_words.names_sport(label):
+                category, sub = card_words.detect_sport_category(label)
+                if category == "Sports Card" and sub.endswith(" Card"):
+                    sport = sub[:-5]
+                    break
+    autographed = squash(str(settings.get("ebay_default_autographed") or ""))
+    specifics = []
+    if sport:
+        specifics.append(("Sport", sport))
+    if year:
+        specifics.append(("Season", year))
+        specifics.append(("Year", year))
+    if set_name:
+        specifics.append(("Set", set_name))
+    if brand:
+        specifics.append(("Manufacturer", brand))
+        specifics.append(("Brand", brand))
+    if autographed:
+        specifics.append(("Autographed", autographed))
+    return {"count": len(rows), "year": year, "brand": brand, "sport": sport,
+            "set": set_name, "specifics": specifics}
+
+
+def describe(rows, attribute=ATTRIBUTE, photos=True, title=""):
     """The confirmation the builder shows: what will be typed, and what never."""
     lines = ["Alex Collect will type this into the eBay page in a window it controls:"]
-    lines += ["  - %s" % step["detail"] for step in plan(rows, attribute, photos)]
+    lines += ["  - %s" % step["detail"]
+              for step in plan(rows, attribute, photos, title)]
     lines += ["",
               "The window is its own (its own profile folder, so the eBay sign-in "
               "made there is kept between runs) - sign in to eBay there the first time.",
@@ -286,6 +351,16 @@ def summary(report):
                for step in report.get("steps") or []):
             lines.append("The listing already had that variation attribute - "
                          "its old values were cleared and the new cards went in.")
+        if counts.get("title") or counts.get("specifics"):
+            bits = []
+            if counts.get("title"):
+                bits.append("the listing title")
+            if counts.get("specifics"):
+                bits.append("%d item specific%s" % (counts["specifics"],
+                                                   "s" if counts["specifics"] != 1 else ""))
+            if counts.get("description"):
+                bits.append("the description")
+            lines.append("Set %s." % ", ".join(bits))
     manual = list(report.get("manual") or [])
     omitted = int(report.get("manual_omitted") or 0)
     if manual:
@@ -998,6 +1073,60 @@ class Session:
                                   "showed no fields" % picked.get("url", ""))
         except CDPError as exc:
             self.enter_problem = "the frame refused the script: %s" % squash(exc)
+        self.editor_context = None
+        return False
+
+    def enter_form(self):
+        """A world in the listing form's frame, before the dialog exists.
+
+        The title, the item specifics and the description live in the
+        editor's frame (bulkedit.ebay.ca) while the page outside still
+        shows only its shell (3.90). Same frame the dialog uses, entered
+        earlier - the probe is the form's own fields, not the dialog's,
+        because nothing has opened Edit variations yet. A frame that
+        never shows fields is left exactly as it was found.
+        """
+        self.enter_problem = ""
+        if self.editor_context is not None:
+            try:
+                self.conn.evaluate("true", timeout=5.0,
+                                   context_id=self.editor_context)
+                return True
+            except CDPError:
+                self.editor_context = None
+        try:
+            tree = self.conn.call("Page.getFrameTree", timeout=10.0)
+        except Exception:
+            return False
+        picked = editor_frame(tree)
+        if not picked:
+            return False
+        try:
+            world = self.conn.call("Page.createIsolatedWorld",
+                                   {"frameId": picked["frameId"],
+                                    "worldName": "alexcollect"},
+                                   timeout=10.0)
+            context = (world or {}).get("executionContextId")
+        except Exception:
+            return False
+        if context is None:
+            return False
+        self.editor_context = int(context)
+        try:
+            self.js(SCRIPT, timeout=25.0)
+            self.ac("init", {"allow": list(ALLOW_CLICK),
+                             "forbid": list(FORBIDDEN_CLICK),
+                             "inFrame": True})
+            #  The form's own fields: the title box and friends arrive
+            #  a beat after the frame does.
+            probe = ("!!document.body && document.body.querySelectorAll("
+                     "'input, textarea').length > 0")
+            for _attempt in range(6):
+                if self.js(probe, timeout=10.0):
+                    return True
+                time.sleep(0.5)
+        except CDPError:
+            pass
         self.editor_context = None
         return False
 
@@ -4054,6 +4183,282 @@ SCRIPT = r"""
     var hits = all(selector);
     return hits.length ? hits[0] : null;
   }
+  function _meta(el) {
+    //  The words that call a control by name: its own attributes, the
+    //  label bound to it, and a short slice of its class (3.90).
+    var bits = [];
+    try { if (el.id) bits.push(el.id); } catch (e) { /* none */ }
+    try { if (el.name) bits.push(el.name); } catch (e) { /* none */ }
+    try { bits.push(el.getAttribute("aria-label") || ""); } catch (e) { /* none */ }
+    try { bits.push(el.getAttribute("placeholder") || ""); } catch (e) { /* none */ }
+    try { bits.push(el.getAttribute("title") || ""); } catch (e) { /* none */ }
+    try { bits.push(el.getAttribute("data-testid") || ""); } catch (e) { /* none */ }
+    try {
+      if (el.id && el.ownerDocument) {
+        var lab = el.ownerDocument.querySelector('label[for="' + el.id + '"]');
+        if (lab) bits.push(textOf(lab));
+      }
+    } catch (e) { /* none */ }
+    try {
+      if (typeof el.className === "string") bits.push(el.className.slice(0, 60));
+    } catch (e) { /* none */ }
+    return squash(bits.filter(Boolean).join(" "));
+  }
+  function _titleBox() {
+    //  The listing form's own title box (3.90): a text control that
+    //  calls itself the title, never the grid's cells or the search.
+    var pool = all("input[type='text'], input:not([type]), textarea");
+    var best = null, bestScore = -1;
+    for (var i = 0; i < pool.length; i++) {
+      var el = pool[i];
+      if (!enabled(el)) continue;
+      var meta = _meta(el);
+      if (!/title/i.test(meta)) continue;
+      if (/search|filter|sku|price|qty|quantity|description|note|comment|keyword|alt.?text|custom.?label/i.test(meta)) continue;
+      var score = 1;
+      if (/listing/i.test(meta)) score += 4;
+      if (String(el.getAttribute("maxlength") || "") === "80") score += 3;
+      if (squash(String(el.value || ""))) score += 2;
+      if (visible(el)) score += 1;
+      if (score > bestScore) { best = el; bestScore = score; }
+    }
+    return best;
+  }
+  function setListingTitle(wanted) {
+    //  Type the builder's title into the form (3.90), read it back.
+    var want = squash(wanted).slice(0, 80);
+    if (!want) return { ok: false, reason: "no title was given" };
+    var box = _titleBox();
+    if (!box) return { ok: false, reason: "no title box on the page" };
+    var before = squash(String(box.value || "")).slice(0, 80);
+    setNativeValue(box, want);
+    var now = squash(String(box.value || "")).slice(0, 80);
+    if (now.toLowerCase() !== want.toLowerCase()) {
+      return { ok: false, reason: "the title box did not keep the text",
+               value: now };
+    }
+    return { ok: true, value: now, before: before };
+  }
+  function _descriptionBox() {
+    //  The description itself - never the short one (3.90).
+    var pool = all("textarea, [contenteditable='true'], input[type='text']");
+    var best = null, bestScore = -1;
+    for (var i = 0; i < pool.length; i++) {
+      var el = pool[i];
+      var meta = _meta(el);
+      if (!/description/i.test(meta)) continue;
+      if (/short|summary|alt|meta/i.test(meta)) continue;
+      var text = (el.tagName === "TEXTAREA" || el.tagName === "INPUT")
+        ? String(el.value || "") : String(el.textContent || "");
+      var score = 1;
+      if (/authentic/i.test(text)) score += 5;
+      if (el.tagName === "TEXTAREA" || el.isContentEditable) score += 2;
+      if (text.length > 40) score += 1;
+      if (visible(el)) score += 1;
+      if (score > bestScore) { best = el; bestScore = score; }
+    }
+    return best;
+  }
+  function rewriteDescription(count, year, brand, sport) {
+    //  The seller's sentence, with this run's count, year, brand and
+    //  sport in it (3.90): "44 authentic 1968 O-Pee-Chee Baseball
+    //  Cards." becomes this run's own words; the rest stays.
+    var el = _descriptionBox();
+    if (!el) return { ok: false, reason: "no description on the page" };
+    var isBox = el.tagName === "TEXTAREA" || el.tagName === "INPUT";
+    var text = isBox ? String(el.value || "") : String(el.textContent || "");
+    if (!squash(text)) return { ok: false, reason: "the description is empty" };
+    var want = String(count);
+    var next = text, changed = false;
+    var segment = /(\d+)\s+authentic\s+\d{4}\s+[^.]*?\s+Cards\b/i;
+    if (segment.test(text) && year && brand && sport) {
+      next = text.replace(segment,
+                          want + " authentic " + year + " " + brand + " " +
+                          sport + " Cards");
+      changed = next !== text;
+    } else if (/authentic/i.test(text)) {
+      //  Without the run's own words only the count can change.
+      next = text.replace(/(\d+)(\s+authentic\b)/i, want + "$2");
+      changed = next !== text;
+    } else {
+      return { ok: false, reason: "the sentence was not found" };
+    }
+    if (!changed) {
+      return { ok: true, changed: false, after: squash(text).slice(0, 140) };
+    }
+    if (isBox) {
+      setNativeValue(el, next);
+    } else {
+      try { el.textContent = next; } catch (e) {
+        return { ok: false, reason: "the description would not take the text" };
+      }
+      fire(el, "input");
+    }
+    var now = isBox ? String(el.value || "") : String(el.textContent || "");
+    if (now !== next) {
+      return { ok: false, refused: true, reason: "the description kept its old text" };
+    }
+    return { ok: true, changed: true, after: squash(next).slice(0, 160) };
+  }
+  function _entryName(name, want) {
+    //  The entry's own words against the one the run wants: exact, a
+    //  prefix ("Sport / Game"), or the suffix ("Card Set" for Set).
+    name = squash(name).toLowerCase();
+    want = squash(want).toLowerCase();
+    if (!name || !want) return false;
+    if (name === want) return true;
+    if (name.indexOf(want + " ") === 0) return true;
+    if (name.length > want.length + 1 &&
+        name.slice(-(want.length + 1)) === " " + want) return true;
+    return false;
+  }
+  function _entry(wanted) {
+    //  One item-specifics entry: the label and the control that holds
+    //  its value (3.90).
+    var want = squash(wanted).toLowerCase();
+    var labels = all("label, dt, th, legend, [class*='label']");
+    for (var i = 0; i < labels.length; i++) {
+      var name = squash(textOf(labels[i]));
+      if (!name || name.length > 40) continue;
+      if (!_entryName(name, want)) continue;
+      var root = labels[i], ctrl = null;
+      try { ctrl = root.control || null; } catch (e) { ctrl = null; }
+      if (!ctrl && root.htmlFor) {
+        try { ctrl = root.ownerDocument.getElementById(root.htmlFor); }
+        catch (e) { ctrl = null; }
+      }
+      if (!ctrl) {
+        ctrl = root.querySelector("input, textarea, select, " +
+                                  "[contenteditable='true'], button");
+      }
+      if (!ctrl && root.parentElement) {
+        ctrl = root.parentElement.querySelector(
+          "input, textarea, select, [contenteditable='true'], button");
+      }
+      var display = "";
+      var sib = root.nextElementSibling;
+      if (sib) display = squash(textOf(sib)) || squash(String(sib.value || ""));
+      if (!display && root.parentElement && root !== root.parentElement) {
+        display = squash(textOf(root.parentElement)).slice(0, 80);
+      }
+      return { label: root, control: ctrl, display: display };
+    }
+    var pool = all("input, textarea, select, [contenteditable='true']");
+    for (var j = 0; j < pool.length; j++) {
+      if (_entryName(_meta(pool[j]), want)) {
+        return { label: null, control: pool[j],
+                 display: squash(String(pool[j].value || "")) };
+      }
+    }
+    return null;
+  }
+  function setSpecific(wanted, value) {
+    //  One listing-level item specific (3.90): a box takes the value
+    //  and the value is read back; a picker is pressed and answered
+    //  by specificChoose after the page has had a moment.
+    var want = squash(wanted), val = squash(value);
+    if (!want || !val) return { ok: false, reason: "no value to enter" };
+    var entry = _entry(want);
+    if (!entry || !entry.control) {
+      return { ok: false, reason: "no entry called " + want };
+    }
+    var ctrl = entry.control;
+    var tag = String(ctrl.tagName || "").toLowerCase();
+    if (tag === "select") {
+      var opts = ctrl.options || [];
+      for (var i = 0; i < opts.length; i++) {
+        if (squash(opts[i].text).toLowerCase() === val.toLowerCase()) {
+          setNativeValue(ctrl, opts[i].value);
+          return { ok: String(ctrl.value) === opts[i].value,
+                   value: squash(String(ctrl.value)) };
+        }
+      }
+      return { ok: false, refused: true, reason: "the list has no " + val };
+    }
+    var editable = tag === "input" || tag === "textarea" ||
+                   ctrl.isContentEditable ||
+                   ctrl.getAttribute("contenteditable") === "true";
+    if (editable) {
+      var kind = tag === "input" ? String(ctrl.type || "text").toLowerCase() : "text";
+      if (tag === "input" && kind !== "text" && kind !== "search") {
+        return { ok: false, reason: "the " + want + " entry is not a box" };
+      }
+      if (ctrl.isContentEditable || ctrl.getAttribute("contenteditable") === "true") {
+        try { ctrl.focus(); } catch (e) { /* none */ }
+        ctrl.textContent = val;
+        fire(ctrl, "input");
+        fire(ctrl, "change");
+        var rich = squash(String(ctrl.textContent || ""));
+        return { ok: rich.toLowerCase() === val.toLowerCase(), value: rich.slice(0, 60) };
+      }
+      setNativeValue(ctrl, val);
+      var now = squash(String(ctrl.value || ""));
+      if (now.toLowerCase() === val.toLowerCase()) return { ok: true, value: now };
+      return { ok: false, refused: true,
+               reason: "the box did not keep the value", value: now };
+    }
+    var res = click(ctrl);
+    if (res && res.ok) return { ok: false, opened: true, reason: "picker pressed" };
+    return { ok: false, refused: true,
+             reason: (res && res.reason) || ("the " + want + " picker would not open") };
+  }
+  function specificChoose(wanted, value) {
+    //  After setSpecific pressed a picker: the option the value names,
+    //  or a box that opened inside the popup (3.90).
+    var want = squash(wanted), val = squash(value);
+    if (!want || !val) return { ok: false, reason: "no value to choose" };
+    var low = val.toLowerCase();
+    var roots = all("[role='dialog'], [role='listbox'], [class*='dropdown'], " +
+                    "[class*='suggest'], [class*='popover'], [class*='menu']");
+    for (var r = 0; r < roots.length; r++) {
+      if (!visible(roots[r])) continue;
+      var pool = all("li, [role='option'], button, a, span, div", roots[r]);
+      for (var i = 0; i < pool.length; i++) {
+        var text = squash(textOf(pool[i]));
+        if (!text || text.length > 60 || text.toLowerCase() !== low) continue;
+        if (!enabled(pool[i])) continue;
+        var res = click(pool[i]);
+        if (res && res.ok) {
+          var entry = _entry(want);
+          var now = entry ? (entry.display || "") : "";
+          return { ok: true, clicked: text.slice(0, 40), now: now.slice(0, 60) };
+        }
+      }
+    }
+    var inputs = all("input, textarea");
+    for (var j = 0; j < inputs.length; j++) {
+      if (!visible(inputs[j]) || !enabled(inputs[j])) continue;
+      setNativeValue(inputs[j], val);
+      pressEnter(inputs[j]);
+      var entry2 = _entry(want);
+      var now2 = entry2 ? (entry2.display || "") : "";
+      if (now2.toLowerCase().indexOf(low) >= 0) {
+        return { ok: true, typed: val.slice(0, 40), now: now2.slice(0, 60) };
+      }
+    }
+    return { ok: false, reason: "nothing open offers " + val };
+  }
+  function formScan() {
+    //  What the listing form carries before Edit variations is opened
+    //  (3.90): the title as it stands, a few labelled entries, and
+    //  whether a description is there at all.
+    var out = { title: "", entries: [], description: false };
+    var box = _titleBox();
+    if (box) out.title = squash(String(box.value || "")).slice(0, 80);
+    var labels = all("label, dt, th, legend");
+    var seen = {};
+    for (var i = 0; i < labels.length && out.entries.length < 12; i++) {
+      var name = squash(textOf(labels[i]));
+      if (!name || name.length > 40 || seen[name]) continue;
+      var entry = _entry(name);
+      if (!entry) continue;
+      seen[name] = 1;
+      out.entries.push({ label: name.slice(0, 40),
+                         value: (entry.display || "").slice(0, 40) });
+    }
+    out.description = !!_descriptionBox();
+    return out;
+  }
   function commit() {
     if (!ensureScope()) return { ok: false, reason: "the editor was not identified, so nothing was pressed" };
     var pool = all("button, [role='button'], a, input[type='button'], input[type='submit']",
@@ -4176,6 +4581,11 @@ SCRIPT = r"""
     variationPhotos: variationPhotos,
     selectVariation: selectVariation,
     variationState: variationState,
+    setListingTitle: setListingTitle,
+    formScan: formScan,
+    setSpecific: setSpecific,
+    specificChoose: specificChoose,
+    rewriteDescription: rewriteDescription,
     clickSelector: clickSelector,
     commit: commit,
     snapshot: snapshot,
@@ -4209,7 +4619,9 @@ def new_report(settings=None):
             "counts": {"values": 0, "values_skipped": 0, "values_failed": 0,
                        "values_listed": 0,
                        "fields": 0, "fields_wanted": 0, "fields_failed": 0,
-                       "photos": 0, "photos_failed": 0},
+                       "photos": 0, "photos_failed": 0,
+                       "title": 0, "specifics": 0, "specifics_wanted": 0,
+                       "description": 0},
             "snapshot": None, "log": ""}
 
 
@@ -4341,7 +4753,7 @@ def _grid_note(seen, opened, rebuild, phases=None):
 
 
 def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=None,
-         executable=None, session=None, sleep=time.sleep, get=None):
+         executable=None, session=None, sleep=time.sleep, get=None, title=""):
     """Type ``rows`` into eBay's Edit variations form; return the run's report.
 
     Never raises: a browser that will not start, a page that will not load
@@ -4540,6 +4952,105 @@ def fill(rows, base, settings=None, attribute=ATTRIBUTE, photos=True, progress=N
         #  One more installation before the page is touched: a redirect
         #  after the load event would have taken the script with it.
         ensure()
+
+        #  The listing form's own sections, before Edit variations
+        #  covers them (3.90): the title the builder was given, the
+        #  item specifics every card in this run shares, and the
+        #  description's sentence with this run's count, year, brand
+        #  and sport. The form lives in the editor's frame - step into
+        #  it now, or ask the page itself.
+        try:
+            if session.enter_form():
+                trace.write("the listing form's frame answered")
+            else:
+                trace.write("no form frame yet - asking the page itself")
+        except Exception as exc:
+            trace.write("form frame: %s" % squash(exc))
+        try:
+            scan = ac("formScan", timeout=15.0) or {}
+        except Exception:
+            scan = {}
+        if isinstance(scan, dict) and isinstance(scan.get("entries"), list):
+            trace.write("form: title=%r entries=%s description=%s" % (
+                squash(scan.get("title"))[:60],
+                [(squash(e.get("label"))[:24], squash(e.get("value"))[:24])
+                 for e in scan.get("entries") if isinstance(e, dict)][:10],
+                bool(scan.get("description"))))
+        title_ok = True
+        if squash(title):
+            try:
+                tans = ac("setListingTitle", squash(title)[:80],
+                          timeout=20.0) or {}
+            except Exception as exc:
+                tans = {"ok": False, "reason": squash(exc)}
+            if isinstance(tans, dict) and tans.get("ok"):
+                report["counts"]["title"] = 1
+                trace.write("title set: %s" % squash(tans.get("value"))[:80])
+            else:
+                title_ok = False
+                reason = squash((tans or {}).get("reason")
+                                if isinstance(tans, dict) else "")                     or "the box refused it"
+                _manual(report, "Set the listing title yourself: %s (%s)"
+                        % (squash(title)[:80], reason))
+                trace.write("title not set: %s" % reason)
+        shared = set_facts(rows, settings)
+        specifics = list(shared.get("specifics") or [])
+        report["counts"]["specifics_wanted"] = len(specifics)
+        specific_set, specific_refused = 0, 0
+        for slabel, svalue in specifics:
+            say("Item specific: %s = %s" % (slabel, svalue))
+            try:
+                sans = ac("setSpecific", slabel, svalue, timeout=20.0) or {}
+            except Exception as exc:
+                sans = {"ok": False, "reason": squash(exc)}
+            if isinstance(sans, dict) and not sans.get("ok") and sans.get("opened"):
+                sleep(0.8)
+                try:
+                    sans = ac("specificChoose", slabel, svalue,
+                              timeout=15.0) or {}
+                except Exception as exc:
+                    sans = {"ok": False, "reason": squash(exc)}
+            if isinstance(sans, dict) and sans.get("ok"):
+                specific_set += 1
+                trace.write("specific %s set" % slabel)
+            elif isinstance(sans, dict) and sans.get("refused"):
+                specific_refused += 1
+                _manual(report, "Set %s to %s yourself (%s)"
+                        % (slabel, svalue,
+                           squash(sans.get("reason")) or "the entry refused it"))
+                trace.write("specific %s refused: %s"
+                            % (slabel, squash(sans.get("reason"))))
+            else:
+                trace.write("specific %s: %s" % (
+                    slabel, squash((sans or {}).get("reason")
+                                   if isinstance(sans, dict) else "")
+                    or "not on the page"))
+        report["counts"]["specifics"] = specific_set
+        try:
+            dans = ac("rewriteDescription", len(rows),
+                      shared.get("year") or "", shared.get("brand") or "",
+                      shared.get("sport") or "", timeout=20.0) or {}
+        except Exception as exc:
+            dans = {"ok": False, "reason": squash(exc)}
+        if isinstance(dans, dict) and dans.get("ok"):
+            report["counts"]["description"] = 1
+            trace.write("description: %s" % squash(dans.get("after") or
+                                                   "updated")[:140])
+        else:
+            trace.write("description: %s" % squash(
+                (dans or {}).get("reason") if isinstance(dans, dict) else "")
+                or "not on the page")
+        detail_bits = []
+        if squash(title):
+            detail_bits.append("title " + ("set" if title_ok else "left for you"))
+        if specifics:
+            detail_bits.append("%d of %d specifics" % (specific_set,
+                                                      len(specifics)))
+        if report["counts"]["description"]:
+            detail_bits.append("description updated")
+        _step(report, "details",
+              title_ok and specific_refused == 0,
+              "; ".join(detail_bits) or "nothing to set", say)
 
         opened = False
         entered = ""
