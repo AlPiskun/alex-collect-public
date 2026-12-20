@@ -87,7 +87,7 @@ from user_settings import (default_scan_dir, has_woo_credentials,
                            restrict_file_permissions, site_admin_url,
                            sync_site_url_to_woo_keys)
 
-VERSION = "3.90"
+VERSION = "3.91"
 
 DEFAULT_SCAN_DIR = default_scan_dir()
 APP_NAME = "Alex Collect Control Panel"
@@ -1902,6 +1902,13 @@ the notes - and it is saved beside the quotes in the orders folder, then
 opened. The pictures are downloaded once and kept, so printing the same order
 again reads nothing at all; a card whose picture cannot be fetched is printed
 as a "no photo" box and counted in the report rather than stopping the sheet.
+
+If the order already has a tracking number, a TRACKING box under the notes adds
+a clickable link for each tracking number - such as "Track Canada Post shipment
+#..." - opening your tracking plugin's own link when it saved one, otherwise the
+carrier's own tracking page (and a carrier-neutral tracking page when the order
+does not name the carrier). An order with no tracking number gets no tracking
+box and no link, and printing still changes nothing on the website.
 
 Nothing here changes an order, a price or a stock count. Without keys the
 order list on the website can be opened from the same row.

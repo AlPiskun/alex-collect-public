@@ -1,4 +1,4 @@
-Alex Collect 3.90 — public core package
+Alex Collect 3.91 — public core package
 
 Root:
   LICENSE                         MIT license for the core
@@ -59,7 +59,9 @@ app/:
   quote_pdf.py                    draw the quote as an A4 PDF - logo, colour,
                                    totals, and a second page when it overruns
   order_pdf.py                    draw an order on the same paper, with a
-                                   picture of every card on it
+                                   picture of every card on it, and a
+                                   clickable tracking link when the order
+                                   has a tracking number
   image_store.py                   move the last batch's card images out of
                                    the way before a new batch writes its own,
                                    and spot the tiles that are only background
