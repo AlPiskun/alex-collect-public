@@ -12,6 +12,11 @@ the right one. That picture is a URL on the order (or on the quote row), and
 this module downloads it once, caches it beside the documents, and draws a
 "no photo" box rather than failing when a shop will not hand it over.
 
+When the order already carries tracking numbers (tracking-plugin meta, custom
+tracking meta, shipping-line tracking, or top-level order fields), a TRACKING
+box below the notes prints one descriptive, clickable link per tracking number.
+An order with no tracking number gets no tracking box and no link.
+
 Nothing here talks to the website except :func:`fetch_images`, which only ever
 fetches pictures: the facts of an order come from the caller, so the sheet can
 be drawn from an order the website just returned, an order read back by its
@@ -20,7 +25,11 @@ number, or a quote that has one - with no network at all in a test.
 from __future__ import annotations
 
 from datetime import date
+import html
+import json
 from pathlib import Path
+import re
+import urllib.parse
 
 import doc_images
 import pdf_writer
@@ -330,6 +339,8 @@ def document(quote=None, order=None, look=None, currency="", today=None):
     notes = _text(quote.get("notes"))
     customer_note = _text(order.get("customer_note"))
     units = sum(item["quantity"] for item in items)
+    trackings = trackings_from_order(order) if order else []
+    first_tracking = trackings[0] if trackings else {}
     return {
         "kind": "order",
         "number": number,
@@ -354,8 +365,725 @@ def document(quote=None, order=None, look=None, currency="", today=None):
         "total": sums.get("total"),
         "notes": notes,
         "customer_note": customer_note,
+        "tracking_items": trackings,
+        "tracking_number": first_tracking.get("number", ""),
+        "tracking_url": first_tracking.get("url", ""),
+        "tracking_label": first_tracking.get("label", ""),
         "look": merged,
     }
+
+
+# ---------------------------------------------------------- tracking links
+#: Link blue that clears 4.5:1 on the pale tracking box tint for every band
+#: colour. ``pdf_writer`` draws link frames without borders, so the words and
+#: their underline are drawn on the page itself.
+TRACKING_LINK_COLOUR = (24, 90, 170)
+
+#: A tracking number whose carrier is not named anywhere on the order gets a
+#: carrier-neutral tracking page for that number rather than being guessed at.
+TRACKING_FALLBACK_URL = "https://parcelsapp.com/en/tracking/{tracking}"
+
+#: Official tracking pages of common carriers (the same URLs WooCommerce
+#: core's own shipping providers use). ``{tracking}`` is URL-encoded.
+_TRACKING_CARRIERS = (
+    {"name": "Canada Post",
+     "url": ("https://www.canadapost-postescanada.ca/track-reperage/en"
+             "#/search?searchFor={tracking}"),
+     "aliases": ("canada post", "canadapost", "postes canada", "xpresspost",
+                 "expedited parcel", "regular parcel", "tracked packet")},
+    {"name": "UPS", "url": "https://www.ups.com/track?tracknum={tracking}",
+     "aliases": ("ups", "united parcel service")},
+    {"name": "FedEx",
+     "url": "https://www.fedex.com/fedextrack/?tracknumbers={tracking}",
+     "aliases": ("fedex", "fed ex", "federal express")},
+    {"name": "Purolator",
+     "url": "https://www.purolator.com/en/shipping/tracking/{tracking}",
+     "aliases": ("purolator",)},
+    {"name": "USPS",
+     "url": "https://tools.usps.com/go/TrackConfirmAction?tLabels={tracking}",
+     "aliases": ("usps", "united states postal service", "us postal service")},
+    {"name": "DHL", "url": "https://www.dhl.com/en/express/tracking.html?AWB={tracking}",
+     "aliases": ("dhl", "dhl express")},
+    {"name": "Royal Mail",
+     "url": "https://www.royalmail.com/track-your-item#/tracking-results/{tracking}",
+     "aliases": ("royal mail",)},
+    {"name": "Australia Post",
+     "url": "https://auspost.com.au/mypost/track/details/{tracking}",
+     "aliases": ("australia post", "auspost")},
+    {"name": "New Zealand Post",
+     "url": "https://www.nzpost.co.nz/tools/tracking?track={tracking}",
+     "aliases": ("new zealand post", "nz post", "nzpost")},
+)
+
+#: Meta keys holding a list (or array-encoded list) of tracking item dicts:
+#: WooCommerce Shipment Tracking and Advanced Shipment Tracking share
+#: ``_wc_shipment_tracking_items``; Order Shipment Tracking uses
+#: ``_ost_tracking_items``. Keys are matched case/separator-insensitively.
+_TRACKING_LIST_KEYS = {
+    "wcshipmenttrackingitems", "osttrackingitems", "trackingitems",
+    "shipmenttrackingitems",
+}
+
+_ITEM_NUMBER_KEYS = ("trackingnumber", "trackingno", "tracknumber", "trackno",
+                     "trackingcode", "tracking")
+_ITEM_URL_KEYS = ("trackinglink", "trackingurl", "customtrackinglink",
+                  "trackinguri")
+_ITEM_PROVIDER_KEYS = (
+    "customtrackingprovider", "trackingprovider", "carriername",
+    "shipmentprovider", "shippingprovider", "carrier", "carrierid",
+)
+_PLACEHOLDER_TOKENS = (
+    "%s", "%1$s", "%2$s", "%3$s", "%number", "%tracking_number%",
+    "%postal_code%", "%country_code%", "%phone_number%", "{tracking", "{number}",
+)
+
+
+def _key_compact(key):
+    return re.sub(r"[^a-z0-9]+", "", str(key or "").lower())
+
+
+def _meta_rows(meta):
+    """``(key, value)`` pairs from a ``meta_data`` list or a plain mapping."""
+    if isinstance(meta, dict):
+        return [(str(key), value) for key, value in meta.items()]
+    rows = []
+    if isinstance(meta, (list, tuple)):
+        for entry in meta:
+            if isinstance(entry, dict) and "key" in entry:
+                rows.append((str(entry.get("key") or ""), entry.get("value")))
+    return rows
+
+
+def _is_tracking_list_key(key):
+    return _key_compact(key) in _TRACKING_LIST_KEYS
+
+
+def _is_tracking_number_key(key):
+    compact = _key_compact(key)
+    return compact in {
+        "tracking", "trackingnumber", "trackingno", "tracknumber", "trackno",
+        "trackingcode", "trackcode", "trackingpin", "shipmenttracking",
+        "shippingtracking", "ordertracking",
+    } or compact.endswith(("trackingnumber", "trackingno", "tracknumber",
+                            "trackingcode"))
+
+
+def _is_tracking_url_key(key):
+    compact = _key_compact(key)
+    return compact in {
+        "trackingurl", "trackinglink", "customtrackinglink", "trackinguri",
+        "trackurl", "tracklink",
+    } or compact.endswith(("trackingurl", "trackinglink"))
+
+
+def _is_tracking_provider_key(key):
+    compact = _key_compact(key)
+    return compact in {
+        "trackingprovider", "trackingcarrier", "trackingcompany",
+        "customtrackingprovider", "shipmentprovider", "shippingprovider",
+        "shipmentcompany", "shippingcompany", "shipmentcarrier",
+        "shippingcarrier", "carrier", "carriername", "carrierid", "courier",
+        "couriername",
+    }
+
+
+def _match_carrier(text):
+    """A ``_TRACKING_CARRIERS`` entry for a carrier name or slug, or ``None``."""
+    raw = str(text or "").strip().lower()
+    if not raw:
+        return None
+    spaced = " %s " % re.sub(r"[^a-z0-9]+", " ", raw).strip()
+    compact = _key_compact(raw)
+    for carrier in _TRACKING_CARRIERS:
+        for alias in carrier["aliases"]:
+            phrase = re.sub(r"[^a-z0-9]+", " ", alias.lower()).strip()
+            tight = _key_compact(alias)
+            if (" %s " % phrase in spaced
+                    or (len(tight) >= 5 and tight in compact)):
+                return carrier
+    return None
+
+
+def _carrier_from_number(number):
+    """Carrier only for unmistakable tracking number shapes, else ``None``."""
+    compact = re.sub(r"[\s-]+", "", str(number or "")).upper()
+    if re.fullmatch(r"1Z[A-Z0-9]{16}", compact):
+        return _match_carrier("UPS")
+    if re.fullmatch(r"\d{16}", compact) or re.fullmatch(r"[A-Z]{2}\d{9}CA", compact):
+        return _match_carrier("Canada Post")
+    if re.fullmatch(r"(?:92|93|94|95)\d{18,28}", compact):
+        return _match_carrier("USPS")
+    return None
+
+
+def _clean_number(value):
+    """A short tracking code on one line, or ``""`` for blanks and labels."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, float):
+        if not value.is_integer():
+            return ""
+        value = int(value)
+    if not isinstance(value, (str, int)):
+        return ""
+    text = _text(html.unescape(str(value)))
+    compact = re.sub(r"\s+", "", text)
+    bad_chars = ("<", ">", "{", "}", ";", '"', "\\", "[", "]", ":")
+    if (len(text) > 90 or len(compact) < 3 or not text
+            or any(ch in text for ch in bad_chars)
+            or "://" in text or len(text.split()) > 6
+            or not any(ch.isdigit() for ch in text)):
+        return ""
+    if text.casefold() in {
+            "0", "none", "null", "n/a", "na", "-", "--", "false", "true",
+            "pending", "tbd", "unknown", "not shipped", "not available"}:
+        return ""
+    return text
+
+
+def _looks_like_link(url):
+    if not isinstance(url, str) or " " in url.strip():
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return False
+    return (parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
+            and parts.hostname.lower() != "localhost")
+
+
+def _candidate_link(value):
+    if not isinstance(value, str):
+        return ""
+    text = html.unescape(value).strip()
+    return text if _looks_like_link(text) else ""
+
+
+_URL_NUMBER_PARAMS = (
+    "trackingnumber", "trackingno", "tracknumber", "tracknum", "tracking",
+    "trackingcode", "tlabels1", "tlabels", "trknbr", "awb", "searchfor",
+    "barcode", "nums", "pin", "piececode", "number",
+)
+_URL_PLAIN_SEGMENTS = {
+    "track", "tracking", "trace", "search", "details", "track-confirmaction",
+    "trackconfirmaction", "results", "track-reperage",
+}
+
+
+def _number_from_url(url):
+    """The tracking number a direct tracking URL carries, or ``""``."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    queries = [parts.query]
+    if "?" in parts.fragment:
+        queries.append(parts.fragment.split("?", 1)[1])
+    params = {}
+    for query in queries:
+        for key, values in urllib.parse.parse_qs(
+                query, keep_blank_values=True).items():
+            params.setdefault(_key_compact(key), []).extend(values)
+    for wanted in _URL_NUMBER_PARAMS:
+        for value in params.get(wanted, []):
+            number = _clean_number(str(value))
+            if number:
+                return re.sub(r"\s+", "", number)
+    for segment in reversed([s for s in parts.path.split("/") if s]):
+        decoded = urllib.parse.unquote(segment)
+        if decoded.lower() in _URL_PLAIN_SEGMENTS or re.search(
+                r"\.[a-z]{2,4}$", decoded, re.I):
+            continue
+        number = _clean_number(decoded)
+        if number:
+            return number
+    return ""
+
+
+def _scalar_numbers(value):
+    """``[(number, inline_url)]`` from one meta field's scalar value."""
+    if value is None or isinstance(value, bool) or isinstance(value, dict):
+        return []
+    if isinstance(value, (list, tuple)):
+        out = []
+        for part in value:
+            if not isinstance(part, dict):
+                out.extend(_scalar_numbers(part))
+        return out
+    if isinstance(value, str):
+        text = value.strip()
+        link = _candidate_link(text)
+        if link:
+            number = _number_from_url(link)
+            return [(number, link)] if number else []
+        pieces = [p for p in re.split(r"[,\r\n;|]+", text) if p.strip()]
+    else:
+        pieces = [value]
+    out = []
+    for piece in pieces:
+        number = _clean_number(piece)
+        if number:
+            out.append((number, ""))
+    return out
+
+
+def _provider_word(value):
+    if value is None or isinstance(value, bool) or isinstance(value, (dict, list)):
+        return ""
+    text = _text(html.unescape(str(value)))
+    if not text or len(text) > 60 or "://" in text or text.casefold() in {
+            "custom", "other", "default", "none", "unknown"}:
+        return ""
+    if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f-]{27,}", text, re.IGNORECASE):
+        return ""       # a plugin's internal UUID for a carrier is not a name
+    return text
+
+
+def _provider_label(text):
+    text = _provider_word(text)
+    if not text:
+        return ""
+    if "_" in text or ("-" in text and " " not in text):
+        text = _text(text.replace("_", " ").replace("-", " "))
+    if text.islower() and len(text) < 30:
+        text = text.title()
+    return text[:1].upper() + text[1:]
+
+
+def _first_values(item, priorities, extra_key=None):
+    """Values in ``item`` ordered by ``priorities`` (compact keys) first."""
+    pairs = [(str(k), v) for k, v in item.items()]
+    used, out = set(), []
+    for wanted in priorities:
+        for index, (key, value) in enumerate(pairs):
+            if index not in used and _key_compact(key) == wanted:
+                used.add(index)
+                out.append((index, key, value))
+    if extra_key is not None:
+        for index, (key, value) in enumerate(pairs):
+            if index not in used and extra_key(key):
+                used.add(index)
+                out.append((index, key, value))
+    return out
+
+
+def _items_from_value(value, depth=0):
+    """Normalize a tracking list meta value to a list of item dicts."""
+    if depth > 8 or value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ("[", "{"):
+            try:
+                return _items_from_value(json.loads(text), depth + 1)
+            except ValueError:
+                return []
+        return []
+    if isinstance(value, dict):
+        if _item_number_pairs(value):
+            return [value]
+        out = []
+        for child in value.values():
+            if isinstance(child, dict):
+                out.extend(_items_from_value(child, depth + 1))
+        return out
+    if isinstance(value, (list, tuple)):
+        out = []
+        for child in value:
+            if isinstance(child, dict) or isinstance(child, (list, tuple)):
+                out.extend(_items_from_value(child, depth + 1))
+            elif _clean_number(child):
+                out.append({"tracking_number": child})
+        return out
+    return []
+
+
+def _item_number_pairs(item):
+    """``[(number, inline_url, meta_key)]`` from a tracking item's dict.
+
+    Stops at the first priority key that holds a real tracking number, so an
+    item's secondary number fields are not mistaken for separate parcels.
+    """
+    ordered = _first_values(item, _ITEM_NUMBER_KEYS, _is_tracking_number_key)
+    #  Inside a tracking item dict, a plain "number" or "pin" is its number too.
+    used_keys = {_key_compact(k) for _i, k, _v in ordered}
+    for index, key, value in _first_values(item, ("number", "pin")):
+        if index not in used_keys:
+            ordered.append((index, key, value))
+            used_keys.add(_key_compact(key))
+    for _index, key, value in ordered:
+        pairs = []
+        if isinstance(value, (dict, list, tuple)):
+            for sub in _items_from_value(value):
+                for num, _inline in _scalar_numbers(_item_value(sub, _ITEM_NUMBER_KEYS)):
+                    pairs.append((num, "", key))
+        else:
+            for num, inline in _scalar_numbers(value):
+                pairs.append((num, inline, key))
+        if pairs:
+            return pairs
+    return []
+
+
+def _item_value(item, priorities):
+    found = _first_values(item, priorities)
+    return found[0][2] if found else None
+
+
+def _item_url(item):
+    """The best URL saved on one tracking item (custom or carrier template)."""
+    for _i, _key, value in _first_values(item, _ITEM_URL_KEYS):
+        link = _candidate_link(value)
+        if link:
+            return link
+    return ""
+
+
+def _records_from_items(items, context_hint="", key_hint=""):
+    records = []
+    for item in items:
+        numbers = _item_number_pairs(item)
+        if not numbers:
+            continue
+        link = _item_url(item)
+        providers = []
+        provider_label = ""
+        for _i, _k, value in _first_values(item, _ITEM_PROVIDER_KEYS):
+            word = _provider_word(value)
+            if not word:
+                continue
+            if not provider_label and _provider_label(word):
+                provider_label = word
+            if word not in providers:
+                providers.append(word)
+        slug = _provider_word(_item_value(item, ("trackingprovider",)))
+        prefer = bool(slug and slug.lower() != "custom")
+        for number, inline_url, meta_key in numbers:
+            records.append({
+                "number": number, "url": inline_url or link,
+                "providers": providers, "provider": provider_label,
+                "prefer_carrier_url": prefer,
+                "key_hint": key_hint or meta_key, "context": context_hint,
+            })
+    return records
+
+
+def _meta_tracking_records(rows, context_hint=""):
+    """Tracking records from one ``meta_data`` table (order, line, etc.)."""
+    rows = list(rows or [])
+    records, numbers, links, providers = [], [], [], []
+
+    for key, value in rows:
+        if _is_tracking_list_key(key):
+            records.extend(_records_from_items(
+                _items_from_value(value), context_hint=context_hint,
+                key_hint=key))
+
+    for key, value in rows:
+        if _is_tracking_list_key(key) or _is_tracking_provider_key(key):
+            continue
+        if _is_tracking_url_key(key):
+            for part in (value if isinstance(value, list) else [value]):
+                link = _candidate_link(part)
+                if link and link not in links:
+                    links.append(link)
+        elif _is_tracking_number_key(key):
+            if isinstance(value, (dict, list, tuple)):
+                records.extend(_records_from_items(
+                    _items_from_value(value), context_hint=context_hint,
+                    key_hint=key))
+            else:
+                for number, inline in _scalar_numbers(value):
+                    numbers.append((number, inline, key))
+
+    for key, value in rows:
+        if _is_tracking_provider_key(key) and not _is_tracking_list_key(key):
+            for part in (value if isinstance(value, list) else [value]):
+                word = _provider_word(part)
+                if word and word not in providers:
+                    providers.append(word)
+
+    for index, (number, inline, key) in enumerate(numbers):
+        url = inline
+        if not url and len(links) == len(numbers):
+            url = links[index]
+        elif not url and len(numbers) == 1 and links:
+            url = links[0]
+        provider = providers[index] if index < len(providers) else (
+            providers[0] if len(providers) == 1 else "")
+        records.append({
+            "number": number, "url": url,
+            "providers": [provider] if provider else [], "provider": provider,
+            "prefer_carrier_url": False, "key_hint": key,
+            "context": context_hint,
+        })
+    return records
+
+
+def _expand_link(template, number, postcode="", country=""):
+    """Fill a tracking link template, or return ``""`` when not usable.
+
+    Handles ``%1$s`` / ``%2$s`` / ``%3$s`` (Woo Shipment Tracking), ``%number%``
+    / ``%postal_code%`` / ``%country_code%`` (AST) and ``%s`` (Order Shipment
+    Tracking). A template needing a postcode or country the order does not
+    have, or still holding placeholders afterwards, is refused so the caller
+    falls back to a real tracking page instead of a broken link.
+    """
+    text = _candidate_link(template)
+    if not text:
+        return ""
+    compact = re.sub(r"\s+", "", number)
+    quoted = urllib.parse.quote(compact, safe="")
+    postcode_q = urllib.parse.quote(
+        re.sub(r"\s+", "", str(postcode or "")), safe="")
+    country_q = urllib.parse.quote(str(country or "").strip().upper(), safe="")
+
+    for marker in ("%tracking_number%", "%number%", "{tracking_number}",
+                   "{tracking}", "{number}"):
+        text = text.replace(marker, quoted)
+    if postcode_q:
+        for marker in ("%postal_code%", "%2$s"):
+            text = text.replace(marker, postcode_q)
+    if country_q:
+        for marker in ("%country_code%", "%3$s"):
+            text = text.replace(marker, country_q)
+    text = text.replace("%1$s", quoted).replace("%s", quoted)
+
+    if any(token in text.lower() for token in _PLACEHOLDER_TOKENS):
+        return ""
+    squashed = re.sub(r"[\s+]+", "", urllib.parse.unquote(text).lower())
+    if compact.lower() not in squashed:
+        return ""
+    return text if _looks_like_link(text) else ""
+
+
+def _make_tracking_entry(record, postcode="", country=""):
+    number = _clean_number(record.get("number"))
+    if not number:
+        return None
+    known = None
+    for provider in record.get("providers") or []:
+        known = _match_carrier(provider)
+        if known:
+            break
+    hint_carrier = (known or _match_carrier(record.get("key_hint"))
+                    or _match_carrier(record.get("context")))
+    use_stored_link = not (record.get("prefer_carrier_url") and hint_carrier)
+    url = (_expand_link(record.get("url"), number, postcode, country)
+           if use_stored_link else "")
+    if not url:
+        carrier = hint_carrier or _carrier_from_number(number)
+    else:
+        #  When a custom link was chosen, only name a carrier the order (or
+        #  the link's own domain) named - not one guessed from digits.
+        try:
+            host = urllib.parse.urlsplit(url).hostname or ""
+        except ValueError:
+            host = ""
+        carrier = hint_carrier or _match_carrier(host)
+    label_carrier = (carrier["name"] if carrier else
+                     _provider_label(record.get("provider")))
+    if not url:
+        compact = urllib.parse.quote(re.sub(r"\s+", "", number), safe="")
+        url = ((carrier["url"] if carrier else TRACKING_FALLBACK_URL)
+               .format(tracking=compact))
+    label = ("Track %s shipment #%s" % (label_carrier, number)
+             if label_carrier else "Track shipment #%s" % number)
+    return {"number": number, "carrier": label_carrier, "url": url,
+            "label": label}
+
+
+def trackings_from_order(order):
+    """Descriptive tracking links on an order, from the fields already loaded.
+
+    Reads ``_wc_shipment_tracking_items`` (WooCommerce Shipment Tracking and
+    Advanced Shipment Tracking), ``_ost_tracking_items`` (Order Shipment
+    Tracking), simple ``tracking_number`` / ``tracking_url`` meta, tracking
+    meta on shipping lines, Woo's fulfillment fields and top-level order
+    fields - with no network request of its own. Repeats of a tracking number
+    are merged into one entry, in the order they first appeared.
+    """
+    if not isinstance(order, dict):
+        return []
+    shipping_lines = [line for line in order.get("shipping_lines") or []
+                      if isinstance(line, dict)]
+    line_contexts = ["%s %s" % (line.get("method_title") or "",
+                                line.get("method_id") or "")
+                     for line in shipping_lines]
+    line_carriers = [c for c in (_match_carrier(text) for text in line_contexts)
+                     if c is not None]
+    order_context = (line_carriers[0]["name"] if len(line_carriers) == 1
+                     else line_contexts[0] if len(line_contexts) == 1 else "")
+
+    shipping = order.get("shipping") or {}
+    billing = order.get("billing") or {}
+    postcode = shipping.get("postcode") or billing.get("postcode") or ""
+    country = shipping.get("country") or billing.get("country") or ""
+
+    pools = [_meta_tracking_records(
+        _meta_rows(order) + _meta_rows(order.get("meta_data")), order_context)]
+    for line, context in zip(shipping_lines, line_contexts):
+        rows = (_meta_rows(line.get("meta_data"))
+                + [(k, v) for k, v in line.items() if k != "meta_data"])
+        pools.append(_meta_tracking_records(rows, context))
+
+    fulfillments = order.get("fulfillments") or []
+    if isinstance(fulfillments, (list, tuple)):
+        for fulfillment in fulfillments:
+            if not isinstance(fulfillment, dict) or \
+                    fulfillment.get("date_deleted"):
+                continue
+            rows = ([(k, v) for k, v in fulfillment.items()
+                     if k != "meta_data"]
+                    + _meta_rows(fulfillment.get("meta_data")))
+            pools.append(_meta_tracking_records(rows, order_context))
+
+    merged, order_keys = {}, []
+    for pool in pools:
+        for record in pool:
+            number = _clean_number(record.get("number"))
+            if not number:
+                continue
+            dedupe = re.sub(r"[\s-]+", "", number).upper()
+            if dedupe not in merged:
+                merged[dedupe] = dict(record, number=number)
+                order_keys.append(dedupe)
+                continue
+            target = merged[dedupe]
+            if not target.get("url") and record.get("url"):
+                target["url"] = record["url"]
+            if not target.get("provider") and record.get("provider"):
+                target["provider"] = record["provider"]
+            for provider in record.get("providers") or []:
+                if provider not in target["providers"]:
+                    target["providers"].append(provider)
+
+    entries = []
+    for key in order_keys:
+        entry = _make_tracking_entry(merged[key], postcode, country)
+        if entry:
+            entries.append(entry)
+    return entries
+
+
+def _tracking_for_document(document):
+    """Tracking entries for the layout; ``document()`` already computed them."""
+    stored = document.get("tracking_items")
+    if isinstance(stored, list) and stored:
+        records = []
+        for item in stored:
+            if not isinstance(item, dict):
+                continue
+            number = item.get("number") or item.get("tracking_number")
+            carrier = item.get("carrier") or item.get("provider") or ""
+            records.append({
+                "number": number, "url": item.get("url"), "label": item.get("label"),
+                "provider": carrier, "providers": [carrier] if carrier else [],
+                "prefer_carrier_url": False, "key_hint": "", "context": "",
+            })
+        #  Keep the already-worded label for clean entries when it matches.
+        return _keep_document_labels(document, records)
+    return trackings_from_order(document)
+
+
+def _keep_document_labels(document, records):
+    labels = {}
+    for item in document.get("tracking_items") or []:
+        if isinstance(item, dict) and item.get("label"):
+            labels[_clean_number(item.get("number"))] = _text(item.get("label"))
+    out = []
+    for record in records:
+        entry = _make_tracking_entry(record)
+        if entry:
+            custom_label = labels.get(entry["number"])
+            if custom_label and entry["number"] in custom_label:
+                entry["label"] = custom_label
+            out.append(entry)
+    return out
+
+
+def _wrap_tracking_lines(page, text, font, width):
+    """Wrap label words to ``width`` px, hard-splitting an over-long code."""
+    lines, current = [], ""
+    for word in str(text or "").split():
+        while page.text_width(word, font) > width and len(word) > 1:
+            cut = len(word) - 1
+            while cut > 1 and page.text_width(word[:cut], font) > width:
+                cut -= 1
+            if current:
+                lines.append(current)
+                current = ""
+            lines.append(word[:cut])
+            word = word[cut:]
+        trial = (current + " " + word).strip()
+        if current and page.text_width(trial, font) > width:
+            lines.append(current)
+            current = word
+        else:
+            current = trial
+    if current or not lines:
+        lines.append(current)
+    return lines
+
+
+def _tracking_layout(page, document, fonts):
+    """``(box_height, placements)`` measured from the box's top (or None)."""
+    items = [item for item in _tracking_for_document(document)
+             if _looks_like_link(item.get("url"))]
+    if not items:
+        return None
+    font = fonts["body_bold"]
+    link_x = page.margin + page.pt(80)
+    text_width = page.right - page.pt(12) - link_x
+    line_pitch = page.pt(18)
+    top_pad, item_gap, bottom_pad = page.pt(8), page.pt(3), page.pt(9)
+    placements, cursor = [], top_pad
+    for item in items:
+        lines = _wrap_tracking_lines(page, item["label"], font, text_width)
+        placements.append((cursor, lines, item))
+        cursor += len(lines) * line_pitch + item_gap
+    return cursor - item_gap + bottom_pad, placements
+
+
+def _draw_tracking(page, document, fonts, y, links=None):
+    """Draw the tracking box at ``y`` and return the next ``y`` below it.
+
+    An order with no tracking draws nothing and returns ``y`` unchanged.
+    """
+    layout = _tracking_layout(page, document, fonts)
+    if layout is None:
+        return y
+    box_height, placements = layout
+    bottom = y + box_height
+    font = fonts["body_bold"]
+    link_x = page.margin + page.pt(80)
+    page.draw.rounded_rectangle(
+        [page.margin, y, page.right, bottom], radius=page.pt(4),
+        fill=quote_pdf.tint(page.colour, 0.93))
+    page.draw.text((page.margin + page.pt(10), y + placements[0][0]), "TRACKING",
+                   font=fonts["label"], fill=quote_pdf.INK)
+    for offset, lines, item in placements:
+        text_y = y + offset
+        start_y, widest, last_bottom = text_y, 0, text_y
+        for line in lines:
+            page.draw.text((link_x, text_y), line, font=font,
+                           fill=TRACKING_LINK_COLOUR)
+            line_w = page.text_width(line, font)
+            try:
+                glyph_bottom = text_y + font.getbbox(line)[3]
+            except AttributeError:
+                glyph_bottom = text_y + page.pt(12)
+            widest = max(widest, line_w)
+            last_bottom = max(last_bottom, glyph_bottom)
+            page.line(link_x, last_bottom + page.pt(2),
+                      link_x + line_w, TRACKING_LINK_COLOUR)
+            text_y += page.pt(18)
+        if links is not None:
+            links.append((link_x - page.pt(1), start_y - page.pt(1),
+                          min(page.right - page.pt(6),
+                              link_x + widest + page.pt(2)),
+                          last_bottom + page.pt(5), item["url"]))
+    return bottom + page.pt(12)
 
 
 # ---------------------------------------------------------------- pictures
@@ -549,12 +1277,8 @@ def _draw_row(page, y, row, fonts, zebra, images):
     return y + height, drawn
 
 
-def _draw_totals(page, document, fonts, y):
-    currency = document.get("currency") or ""
-    right = page.right
-    box_left = right - int((right - page.margin) * 0.42)
-    body = fonts["body"]
-    amount_font = fonts["body_bold"]
+def _total_lines(document, currency):
+    """The label/amount pairs the totals column prints, in order."""
     lines = [("Subtotal", quote_model.money(document.get("subtotal"), currency))]
     #  One line per thing that was taken off, so an order holding a coupon and
     #  a fee line for it - or a quote's discount, which arrives as a fee - reads
@@ -576,6 +1300,48 @@ def _draw_totals(page, document, fonts, y):
         lines.append(("Tax", quote_model.money(document["tax"], currency)))
     if (document.get("other") or 0) != 0:
         lines.append(("Other", quote_model.money(document["other"], currency)))
+    return lines
+
+
+def _notes_text(document):
+    blocks = []
+    if document.get("customer_note"):
+        blocks.append("Customer's note: %s" % document["customer_note"])
+    if document.get("notes"):
+        blocks.append(document["notes"])
+    return "\n".join(blocks)
+
+
+def _tail_height(page, document, fonts):
+    """Room the totals, notes, tracking box and sign-off need under the rows.
+
+    Measured with the same wrapping and row counts the draw calls use, so a
+    long tracking list or a long note moves onto its own page instead of
+    colliding with the TOTAL bar, the sign-off or the footer.
+    """
+    height = page.pt(14) + page.pt(3) + page.pt(30)
+    height += page.pt(17) * len(_total_lines(
+        document, document.get("currency") or ""))
+    notes = _notes_text(document)
+    if notes:
+        height += page.pt(16) + page.pt(12)
+        lines = page.wrap(notes, fonts["body"],
+                          page.right - page.margin - page.pt(24))
+        height += page.pt(13) * len(lines)
+    layout = _tracking_layout(page, document, fonts)
+    if layout:
+        height += page.pt(8) + layout[0] + page.pt(12)
+    height += page.pt(72)       # sign-off lines and air above the footer
+    return height
+
+
+def _draw_totals(page, document, fonts, y):
+    currency = document.get("currency") or ""
+    right = page.right
+    box_left = right - int((right - page.margin) * 0.42)
+    body = fonts["body"]
+    amount_font = fonts["body_bold"]
+    lines = _total_lines(document, currency)
     for label, value in lines:
         page.draw.text((box_left, y), label, font=body, fill=quote_pdf.SOFT)
         page.draw.text((right - page.text_width(value, amount_font), y), value,
@@ -596,14 +1362,9 @@ def _draw_totals(page, document, fonts, y):
 
 
 def _draw_notes(page, document, fonts, y):
-    blocks = []
-    if document.get("customer_note"):
-        blocks.append("Customer's note: %s" % document["customer_note"])
-    if document.get("notes"):
-        blocks.append(document["notes"])
-    if not blocks:
+    text = _notes_text(document)
+    if not text:
         return y
-    text = "\n".join(blocks)
     available = quote_pdf.reserve_footer(page) - y
     if available < page.pt(30):
         return y
@@ -644,8 +1405,13 @@ def _draw_signoff(page, fonts, y):
     return line_y + page.pt(8)
 
 
-def build_pages(document, images=None, dpi=quote_pdf.PRINT_DPI):
-    """Every page of the order sheet, as images - the PDF is these in order."""
+def build_pages(document, images=None, dpi=quote_pdf.PRINT_DPI, links=None):
+    """Every page of the order sheet, as images - the PDF is these in order.
+
+    With ``links`` (a dict) given, it is filled as page index -> list of
+    ``(x0, y0, x1, y1, url)`` rectangles in page pixels for the tracking
+    links drawn on that page, for ``pdf_writer.write`` to make clickable.
+    """
     colour = quote_pdf.parse_colour((document.get("look") or {}).get("color"))
     rows = None
     index = 0
@@ -653,6 +1419,7 @@ def build_pages(document, images=None, dpi=quote_pdf.PRINT_DPI):
     drawn = [0, 0]
     while True:
         page = quote_pdf.Page(dpi)
+        page_links = []
         page.colour = colour
         page.on_colour = quote_pdf.text_on(colour)
         page.logo = quote_pdf.load_logo((document.get("look") or {}).get("logo"))
@@ -675,7 +1442,7 @@ def build_pages(document, images=None, dpi=quote_pdf.PRINT_DPI):
         #  totals beneath them, or it is filled edge to edge with cards and
         #  the totals wait for the page that ends the order.
         full = quote_pdf.reserve_footer(page) - page.pt(10)
-        tail = page.pt(210)
+        tail = _tail_height(page, document, fonts)
         fits_full, cursor = 0, y
         while index + fits_full < len(rows) and \
                 cursor + rows[index + fits_full]["height"] <= full:
@@ -697,6 +1464,12 @@ def build_pages(document, images=None, dpi=quote_pdf.PRINT_DPI):
             placed += 1
         more = index < len(rows) and placed > 0
         if not more:
+            if placed and y + tail > quote_pdf.reserve_footer(page):
+                #  Cards filled this page to the bottom: totals, notes,
+                #  tracking and sign-off get the next page rather than being
+                #  squeezed into the footer's band.
+                pages.append(page.image)
+                continue
             if not rows:
                 page.draw.text((page.margin, y + page.pt(12)),
                                "No cards on this order yet.",
@@ -705,8 +1478,12 @@ def build_pages(document, images=None, dpi=quote_pdf.PRINT_DPI):
             y += page.pt(14)
             y = _draw_totals(page, document, fonts, y)
             y = _draw_notes(page, document, fonts, y + page.pt(16))
+            y = _draw_tracking(page, document, fonts, y + page.pt(8),
+                               links=page_links)
             _draw_signoff(page, fonts, y + page.pt(6))
         pages.append(page.image)
+        if links is not None and page_links:
+            links[len(pages) - 1] = page_links
         if index >= len(rows):
             break
     left = "Order #%s - %s - %s" % (document.get("number") or "-",
@@ -720,10 +1497,11 @@ def build_pages(document, images=None, dpi=quote_pdf.PRINT_DPI):
 
 def render(document, path, images=None, dpi=quote_pdf.PRINT_DPI):
     """Write the order sheet as a PDF; returns ``{path, pages, pictures}``."""
-    pages, counts = build_pages(document, images=images, dpi=dpi)
+    links = {}
+    pages, counts = build_pages(document, images=images, dpi=dpi, links=links)
     target = Path(str(path))
     try:
-        pdf_writer.write(pages, target, dpi=dpi, title="Order sheet")
+        pdf_writer.write(pages, target, links=links, dpi=dpi, title="Order sheet")
     except (OSError, ValueError) as exc:
         raise quote_model.QuoteError(
             "The PDF could not be written to %s (%s)." % (target, exc),

@@ -9,6 +9,7 @@ the page, and the paper itself is compared with the quote's - same band, same
 colour, same logo plate - because "the same settings as the quote PDF" is a
 claim about pixels, not about intentions.
 """
+import json
 import os
 import tempfile
 from datetime import date
@@ -18,6 +19,7 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw
 
 import order_pdf
+import pdf_writer
 import quote as quote_model
 import quote_pdf
 
@@ -613,6 +615,344 @@ def test_pages():
           len(pages) == 1, len(pages))
 
 
+# ------------------------------------------------- 4b. tracking link data
+def _wc_tracking(items):
+    return [{"key": "_wc_shipment_tracking_items", "value": items}]
+
+
+def test_tracking():
+    print()
+    print("== 4b. tracking links on the order ==")
+    quote = quote_with_cards()
+
+    plain = order_pdf.document(quote=quote, order=order_for(quote))
+    check("an order with no tracking number has no tracking link to print",
+          plain["tracking_items"] == [] and plain["tracking_url"] == ""
+          and plain["tracking_number"] == "", plain["tracking_items"])
+    q_sheet = order_pdf.document(quote=quote)
+    check("and a quote printed on its own has none either",
+          q_sheet["tracking_items"] == [] and q_sheet["tracking_url"] == "",
+          q_sheet["tracking_items"])
+    noise = order_for(quote, meta_data=[
+        {"key": "shipping_label_url", "value": "https://shop.example/label-1.pdf"},
+        {"key": "_order_notes", "value": "Tracking to follow when shipped"},
+        {"key": "_wc_shipment_tracking_items", "value": [
+            {"tracking_number": "", "tracking_provider": "canada-post"},
+            {"tracking_number": "Pending", "tracking_provider": "ups"},
+            {"tracking_number": None, "tracking_provider": "ups"},
+        ]}])
+    check("label PDFs, shipping notes and blank tracking numbers are not links",
+          order_pdf.trackings_from_order(noise) == [],
+          order_pdf.trackings_from_order(noise))
+
+    cp_num = "1234 5678 9012 3456"
+    cp_order = order_for(quote, meta_data=_wc_tracking([
+        {"tracking_number": cp_num, "tracking_provider": "canada-post",
+         "custom_tracking_provider": "", "custom_tracking_link": "",
+         "date_shipped": 1760000000}]))
+    cp_sheet = order_pdf.document(quote=quote, order=cp_order)
+    cp_items = cp_sheet["tracking_items"]
+    cp_url = ("https://www.canadapost-postescanada.ca/track-reperage/en"
+              "#/search?searchFor=1234567890123456")
+    check("a Canada Post tracking number makes a Canada Post tracking link",
+          len(cp_items) == 1 and cp_items[0]["url"] == cp_url
+          and cp_items[0]["number"] == cp_num, cp_items)
+    check("its words name the carrier and the tracking number",
+          cp_items[0]["label"] == "Track Canada Post shipment #" + cp_num,
+          cp_items)
+    check("and the document carries it where the sheet reads it",
+          cp_sheet["tracking_url"] == cp_url
+          and cp_sheet["tracking_number"] == cp_num, cp_sheet["tracking_url"])
+
+    stale = order_pdf.trackings_from_order(order_for(quote, meta_data=_wc_tracking([
+        {"tracking_number": "1234567890123456", "tracking_provider": "canada-post",
+         "custom_tracking_link": "https://www.canadapost.ca/cpotools/apps/track?pin=1234567890123456"}])))
+    check("a predefined carrier uses its current official tracking page even if "
+          "an old link template was left in meta",
+          len(stale) == 1 and stale[0]["url"] == cp_url, stale)
+
+    ups_url = "https://www.ups.com/track?tracknum=1Z999AA10123456784"
+    for label, meta_key, value in (
+            ("an AST tracking slug", "_wc_shipment_tracking_items",
+             [{"tracking_number": "1Z999AA10123456784",
+               "tracking_provider": "ups"}]),
+            ("Order Shipment Tracking's carrier_id", "_ost_tracking_items",
+             [{"tracking_number": "1Z999AA10123456784", "carrier_id": "ups",
+               "tracking_link": ""}]),
+            ("a plain tracking_number meta field", "tracking_number",
+             "1Z999AA10123456784")):
+        found = order_pdf.trackings_from_order(
+            order_for(quote, meta_data=[{"key": meta_key, "value": value}]))
+        check("UPS is recognised from %s and links to UPS" % label,
+              len(found) == 1 and found[0]["url"] == ups_url
+              and "UPS" in found[0]["label"] and found[0]["url"].startswith("https://"),
+              found)
+
+    custom = order_for(quote, meta_data=_wc_tracking([
+        {"tracking_number": "AB 1234/56", "tracking_provider": "custom",
+         "custom_tracking_provider": "Maple Courier",
+         "custom_tracking_link": "https://courier.example/track/%1$s"},
+        {"tracking_number": "99887766", "tracking_provider": "custom",
+         "custom_tracking_provider": "Zed Post",
+         "custom_tracking_link":
+             "https://zed.example/t?pin=%number%&pc=%postal_code%&c=%country_code%"},
+    ]))
+    found = order_pdf.trackings_from_order(custom)
+    check("a custom carrier's own tracking link is used for its tracking number",
+          len(found) == 2
+          and found[0]["url"] == "https://courier.example/track/AB1234%2F56"
+          and found[0]["label"] == "Track Maple Courier shipment #AB 1234/56",
+          found)
+    check("AST's %number%, %postal_code% and %country_code% are filled in",
+          len(found) == 2
+          and found[1]["url"] == ("https://zed.example/t?pin=99887766"
+                                  "&pc=L9W2C3&c=CA"), found)
+
+    ost = order_for(quote, meta_data=[{
+        "key": "_ost_tracking_items",
+        "value": [{"tracking_number": "RR123456789CA", "carrier_name": "Purolator",
+                   "carrier_id": "purolator",
+                   "tracking_link": "https://p.example/go/%s"}]}])
+    found = order_pdf.trackings_from_order(ost)
+    check("Order Shipment Tracking's %s link template is expanded",
+          len(found) == 1 and found[0]["url"] == "https://p.example/go/RR123456789CA"
+          and "Purolator" in found[0]["label"], found)
+
+    missing_pc = order_for(quote, meta_data=_wc_tracking([
+        {"tracking_number": "CC12345678", "custom_tracking_provider": "Local",
+         "custom_tracking_link": "https://local.example/t?id=%1$s&zip=%2$s"}]),
+        shipping={}, billing={})
+    found = order_pdf.trackings_from_order(missing_pc)
+    check("a link template missing the postcode it needs falls back to a clean "
+          "tracking page for the number, never a half-filled URL",
+          found[0]["url"] == "https://parcelsapp.com/en/tracking/CC12345678"
+          and "%" not in found[0]["url"], found)
+
+    js_meta = _wc_tracking([
+        {"tracking_number": "77332211", "custom_tracking_provider": "Custom",
+         "custom_tracking_link": "javascript:alert(1)"}])
+    found = order_pdf.trackings_from_order(order_for(quote, meta_data=js_meta))
+    check("a non-HTTP(S) link on an order is never put on the PDF as a link",
+          len(found) == 1 and found[0]["url"].startswith("https://")
+          and "javascript" not in found[0]["url"].lower(), found)
+
+    unknown = order_pdf.trackings_from_order(order_for(quote, meta_data=[
+        {"key": "tracking_number", "value": "XY987654321Z"}]))
+    check("a tracking number from a shop key with no carrier still gets a "
+          "working tracking link and says what it tracks",
+          len(unknown) == 1
+          and unknown[0]["url"] == "https://parcelsapp.com/en/tracking/XY987654321Z"
+          and "XY987654321Z" in unknown[0]["label"], unknown)
+
+    top_level = order_pdf.trackings_from_order(order_for(
+        quote, tracking_number="TT11223344"))      # a top-level order field
+    check("a tracking number stored on the order's own fields is read too",
+          len(top_level) == 1 and "TT11223344" in top_level[0]["url"], top_level)
+
+    #  Some meta rows are saved as JSON or PHP-serialized strings by plugins.
+    #  Woo REST returns arrays decoded, or occasionally double-encoded JSON.
+    for label, val in (
+            ("JSON text", json.dumps([{"tracking_number": "99887766554",
+                                       "tracking_provider": "ups"}])),):
+        found = order_pdf.trackings_from_order(order_for(quote, meta_data=[
+            {"key": "_wc_shipment_tracking_items", "value": val}]))
+        check("tracking items saved as %s are read cleanly" % label,
+              len(found) == 1 and found[0]["url"] == (
+                  "https://www.ups.com/track?tracknum=99887766554"), found)
+
+    #  The same parcel often appears in two plugins' meta: print it once.
+    dup_order = order_for(quote, meta_data=(
+        _wc_tracking([{"tracking_number": "1234567890123456",
+                       "tracking_provider": "canada-post"}])
+        + [{"key": "_tracking_number", "value": "1234567890123456"},
+           {"key": "tracking_number", "value": "999888777"},
+           {"key": "tracking_number", "value": "999888777"}]))
+    found = order_pdf.trackings_from_order(dup_order)
+    check("the same tracking number saved by two plugins is listed once, "
+          "alongside the other distinct numbers",
+          [item["number"] for item in found]
+          == ["1234567890123456", "999888777"], found)
+
+    #  Also meta on a shipping line rather than on the order itself.
+    line_order = order_for(quote, shipping_lines=[
+        {"method_title": "Canada Post Expedited Parcel",
+         "method_id": "canada_post", "total": "12.00", "meta_data": [
+             {"key": "tracking_number", "value": "9999888877776666"}]}])
+    found = order_pdf.trackings_from_order(line_order)
+    check("a tracking number on a shipping line uses that line's carrier name",
+          len(found) == 1 and found[0]["carrier"] == "Canada Post"
+          and "9999888877776666" in found[0]["url"], found)
+
+
+# ---------------------------------------------- 4c. tracking links in the PDF
+def _colour_pixels(page, colour):
+    draw = page.load()
+    width, height = page.size
+    return {(x, y) for y in range(height) for x in range(width)
+            if draw[x, y] == colour}
+
+
+def _tail_geometry():
+    """Wrap totals/notes/signoff so real drawing happens and its y's are kept."""
+    real_totals, real_notes = order_pdf._draw_totals, order_pdf._draw_notes
+    real_signoff = order_pdf._draw_signoff
+    geo = {"totals": {}, "notes": {}, "signoff": {}}
+
+    def totals(page, document, fonts, y):
+        end = real_totals(page, document, fonts, y)
+        geo["totals"][id(page.image)] = (y, end)
+        return end
+
+    def notes(page, document, fonts, y):
+        end = real_notes(page, document, fonts, y)
+        geo["notes"][id(page.image)] = (y, end)
+        return end
+
+    def signoff(page, fonts, y):
+        geo["signoff"][id(page.image)] = y
+        return real_signoff(page, fonts, y)
+
+    return geo, (patch.object(order_pdf, "_draw_totals", totals),
+                 patch.object(order_pdf, "_draw_notes", notes),
+                 patch.object(order_pdf, "_draw_signoff", signoff))
+
+
+def test_tracking_pdf():
+    print()
+    print("== 4c. tracking links in the printed PDF ==")
+    import pdf_writer
+
+    quote = quote_with_cards()
+    order = order_for(quote, meta_data=_wc_tracking([
+        {"tracking_number": "1234 5678 9012 3456",
+         "tracking_provider": "canada-post"},
+        {"tracking_number": "1Z999AA10123456784", "tracking_provider": "ups"},
+    ]))
+    sheet = order_pdf.document(quote=quote, order=order)
+    want_urls = [item["url"] for item in sheet["tracking_items"]]
+    dpi = 100
+    page_for = quote_pdf.Page(dpi)
+    footer_top = quote_pdf.reserve_footer(page_for)
+
+    links = {}
+    geo, patches = _tail_geometry()
+    with patches[0], patches[1], patches[2]:
+        pages, _counts = order_pdf.build_pages(sheet, dpi=dpi, links=links)
+    rects = links.get(len(pages) - 1, [])
+    last_id = id(pages[-1])
+    check("link rectangles are recorded on the page that shows tracking",
+          sorted(links) == [len(pages) - 1] and len(rects) == len(want_urls)
+          and [r[4] for r in rects] == want_urls, links)
+    check("each rectangle sits inside the page and above the footer",
+          all(0 < r[2] - r[0] and r[0] >= page_for.margin - page_for.pt(2)
+              and r[2] <= page_for.right and r[3] < footer_top for r in rects),
+          rects)
+    check("the two tracking links have separate rectangles that do not overlap",
+          all(rects[a][3] < rects[b][1] for a in range(len(rects))
+              for b in range(a + 1, len(rects))), rects)
+
+    #  Geometry recorded from the real draw calls: totals, then notes, then
+    #  tracking, then PACKED BY / DATE above the footer strip.
+    totals_span = geo["totals"].get(last_id)
+    notes_span = geo["notes"].get(last_id)
+    signoff_y = geo["signoff"].get(last_id)
+    check("tracking is drawn below the totals and notes, above sign-off and footer",
+          bool(rects) and totals_span is not None and notes_span is not None
+          and signoff_y is not None
+          and totals_span[1] <= min(r[1] for r in rects)
+          and notes_span[1] <= min(r[1] for r in rects)
+          and max(r[3] for r in rects) < signoff_y
+          and signoff_y + page_for.pt(46) <= footer_top,
+          (totals_span, notes_span, signoff_y, rects, footer_top))
+
+    #  Link-blue ink is only drawn inside a link's rectangle - and every link
+    #  rectangle has link-blue text inside it, not an empty box.
+    ink_by_page = [_colour_pixels(p, order_pdf.TRACKING_LINK_COLOUR) for p in pages]
+    ink_last = ink_by_page[-1]
+    check("every tracking link's words are drawn in link blue inside its box",
+          len(rects) == len(want_urls) and bool(ink_last)
+          and all(any(r[0] <= x <= r[2] and r[1] <= y <= r[3]
+                      for (x, y) in ink_last) for r in rects),
+          [len(ink) for ink in ink_by_page])
+    check("no link-blue text is drawn on any page without a link over it",
+          all(not ink for ink in ink_by_page[:-1]) and all(
+              any(r[0] <= x <= r[2] and r[1] <= y <= r[3] for r in rects)
+              for (x, y) in ink_last), [len(ink) for ink in ink_by_page])
+
+    root = Path(tempfile.mkdtemp())
+    info = order_pdf.render(sheet, root / "tracked.pdf", dpi=dpi)
+    check("the saved PDF really has clickable link annotations to those URLs",
+          pdf_writer.read_links(info["path"]) == want_urls,
+          pdf_writer.read_links(info["path"]))
+
+    #  The panel's own writer path (fetch pictures, then render) writes them too.
+    via_panel = order_pdf.render_with_pictures(
+        sheet, root / "panel-order.pdf", root,
+        fetch=lambda urls, folder, progress=None: {}, dpi=dpi)
+    check("render_with_pictures - what Print an order calls - writes them too",
+          pdf_writer.read_links(via_panel["path"]) == want_urls,
+          pdf_writer.read_links(via_panel["path"]))
+
+    #  Without a tracking number: no link rectangles, no blue ink, no annotations.
+    bare = order_pdf.document(quote=quote, order=order_for(quote))
+    bare_links = {}
+    bare_pages, _counts = order_pdf.build_pages(bare, dpi=dpi, links=bare_links)
+    bare_info = order_pdf.render(bare, root / "untracked.pdf", dpi=dpi)
+    check("an order with no tracking number gets no link box or PDF link at all",
+          bare_links == {} and pdf_writer.read_links(bare_info["path"]) == []
+          and not any(_colour_pixels(p, order_pdf.TRACKING_LINK_COLOUR)
+                      for p in bare_pages),
+          (bare_links, pdf_writer.read_links(bare_info["path"])))
+    q_only = order_pdf.document(quote=quote)
+    q_links = {}
+    order_pdf.build_pages(q_only, dpi=dpi, links=q_links)
+    q_info = order_pdf.render(q_only, root / "quote-sheet.pdf", dpi=dpi)
+    check("nor does a quote printed without an order",
+          q_links == {} and pdf_writer.read_links(q_info["path"]) == [])
+
+    #  A long order still paginates, and tracking goes on the page with the totals.
+    many = [{"name": "Card #%d from a long order" % i, "product_id": 2000 + i,
+             "quantity": 1, "price": 4.0, "total": "4.00", "sku": "SKU-%d" % i,
+             "image": ""} for i in range(28)]
+    long_order = order_for(
+        quote, line_items=many, total="112.00",
+        customer_note="Please pack every card carefully. " * 12,
+        notes="Signature required on delivery.",
+        meta_data=_wc_tracking([
+            {"tracking_number": "1234 5678 9012 3456",
+             "tracking_provider": "canada-post"},
+            {"tracking_number": "1Z999AA10123456784", "tracking_provider": "ups"},
+            {"tracking_number": "LoremIpsumDolorSitAmetConsecteturLongTrackingCode1234567890",
+             "custom_tracking_provider": "A Very Long International Parcel Carrier Name",
+             "custom_tracking_link": "https://long.example/track/%s"},
+        ]))
+    long_sheet = order_pdf.document(quote=quote, order=long_order)
+    long_links = {}
+    long_geo, long_patches = _tail_geometry()
+    with long_patches[0], long_patches[1], long_patches[2]:
+        long_pages2, _counts = order_pdf.build_pages(
+            long_sheet, dpi=dpi, links=long_links)
+    long_last_id = id(long_pages2[-1])
+    long_rects = long_links.get(len(long_pages2) - 1, [])
+    long_totals = long_geo["totals"].get(long_last_id)
+    long_notes = long_geo["notes"].get(long_last_id)
+    long_signoff = long_geo["signoff"].get(long_last_id)
+    long_info = order_pdf.render(long_sheet, root / "long-tracked.pdf", dpi=dpi)
+    check("a long order with tracking still paginates and keeps every tracking link",
+          len(long_pages2) > 1 and len(long_rects) == 3
+          and pdf_writer.read_links(long_info["path"]) ==
+          [item["url"] for item in long_sheet["tracking_items"]],
+          (len(long_pages2), len(long_rects),
+           pdf_writer.read_links(long_info["path"])))
+    check("and tracking on the last page still clears totals, notes and footer",
+          long_totals and long_notes and long_signoff
+          and sorted(long_links) == [len(long_pages2) - 1]
+          and max(long_totals[1], long_notes[1]) <= min(r[1] for r in long_rects)
+          and max(r[3] for r in long_rects) < long_signoff
+          and long_signoff + page_for.pt(46) <= footer_top,
+          (long_totals, long_notes, long_signoff, long_rects))
+
+
 def test_private_file():
     print()
     print("== 5. the sheet belongs to this account, not the whole PC ==")
@@ -645,6 +985,8 @@ def main():
     test_paper()
     test_letterhead_and_number()
     test_pages()
+    test_tracking()
+    test_tracking_pdf()
     test_private_file()
     print()
     print("=" * 60)
