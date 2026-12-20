@@ -91,6 +91,10 @@ class FakeSession:
         self.calls.append(("node_id", selector))
         return "object:%s" % selector
 
+    def enter_form(self):
+        self.calls.append(("enter_form", ()))
+        return True
+
     def enter_editor(self):
         self.calls.append(("enter_editor",))
         self.enter_problem = "no editor frame"
@@ -760,9 +764,9 @@ class FakeFillTests(unittest.TestCase):
         self.assertEqual(counts["photos"], 6)
         self.assertEqual(report["manual"], [])
         names = [step["name"] for step in report["steps"]]
-        self.assertEqual(names, ["open", "wait", "variations", "attribute",
-                                 "cleanup", "values", "grid", "fields",
-                                 "photos", "apply"])
+        self.assertEqual(names, ["open", "wait", "details", "variations",
+                                 "attribute", "cleanup", "values", "grid",
+                                 "fields", "photos", "apply"])
         #  every row got its three fields and its two photos
         self.assertEqual(sum(1 for name, *_rest in session.calls if name == "setCell"), 9)
         self.assertEqual(sum(1 for name, *_rest in session.calls if name == "set_files"), 3)
@@ -807,11 +811,118 @@ class FakeFillTests(unittest.TestCase):
                      "commit": {"ok": True, "clicked": "Apply"}}
         report, session, _folder = self.run_fill(responses, photos=False)
         self.assertTrue(report["ok"], report)
-        step = report["steps"][2]
+        step = report["steps"][3]
         self.assertEqual(step["name"], "variations")
         self.assertIn("clicked", step["detail"])
         self.assertTrue(any(name == "openVariations"
                             for name, *_rest in session.calls))
+
+    def test_plan_and_describe_name_the_title_when_there_is_one(self):
+        steps = af.plan(sample_rows(3),
+                        title="1967 O-Pee-Chee Baseball - 3 cards")
+        self.assertEqual([s["name"] for s in steps],
+                         ["open", "details", "variations", "attribute",
+                          "cleanup", "values", "grid", "fields", "photos",
+                          "apply"])
+        self.assertIn("1967 O-Pee-Chee Baseball - 3 cards", steps[1]["detail"])
+        text = af.describe(sample_rows(2), title="My Set Title")
+        self.assertIn("My Set Title", text)
+
+    def test_set_facts_reads_the_run_and_never_guesses_a_sport(self):
+        rows = [{"label": "#100 Frank Robinson 1967 O-Pee-Chee",
+                 "facts": {"Year": "1967", "Set": "1967 O-Pee-Chee",
+                           "Brand": "O-Pee-Chee", "Sport": "Baseball"}}]
+        shared = af.set_facts(rows, {})
+        self.assertEqual(shared["sport"], "Baseball")
+        self.assertEqual(shared["year"], "1967")
+        pairs = dict(shared["specifics"])
+        self.assertEqual(pairs["Season"], "1967")
+        self.assertEqual(pairs["Year"], "1967")
+        self.assertEqual(pairs["Set"], "1967 O-Pee-Chee")
+        self.assertEqual(pairs["Manufacturer"], "O-Pee-Chee")
+        #  a label that names no sport is never guessed as hockey
+        bare = [{"label": "#1 The Champs (Frank Robinson / Hank Bauer)",
+                 "facts": {"Year": "1967"}}]
+        self.assertEqual(af.set_facts(bare, {})["sport"], "")
+        #  a label that does name one is believed
+        named = [{"label": "1967 O-Pee-Chee Baseball Cards", "facts": {}}]
+        self.assertEqual(af.set_facts(named, {})["sport"], "Baseball")
+        #  the settings fill in the one fact no card carries
+        with_auto = af.set_facts(rows, {"ebay_default_autographed": "Yes"})
+        self.assertEqual(dict(with_auto["specifics"])["Autographed"], "Yes")
+
+    def test_the_title_the_builder_gave_is_typed_into_the_form(self):
+        responses = {"ready": {"ready": True},
+                     "inVariations": True,
+                     "ensureAttribute": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True},
+                     "setCell": {"ok": True},
+                     "fileInput": '[data-ac-mark="ac9"]',
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, session, _folder = self.run_fill(
+            responses, photos=False,
+            title="1967 O-Pee-Chee Baseball Cards - 3 cards")
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["counts"]["title"], 1)
+        asked = [rest[0] for name, *rest in session.calls
+                 if name == "setListingTitle" and rest]
+        self.assertEqual(asked, [("1967 O-Pee-Chee Baseball Cards - 3 cards",)])
+        details = [s for s in report["steps"] if s["name"] == "details"]
+        self.assertTrue(details and details[0]["ok"], report["steps"])
+        self.assertIn("title set", details[0]["detail"])
+
+    def test_the_shared_facts_become_item_specifics(self):
+        rows = sample_rows(3)
+        for row in rows:
+            row["facts"] = {"Year": "1967", "Set": "1967 O-Pee-Chee",
+                            "Brand": "O-Pee-Chee", "Sport": "Baseball"}
+        responses = {"ready": {"ready": True},
+                     "inVariations": True,
+                     "ensureAttribute": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True},
+                     "setCell": {"ok": True},
+                     "fileInput": '[data-ac-mark="ac9"]',
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, session, _folder = self.run_fill(responses, rows=rows,
+                                                 photos=False)
+        self.assertTrue(report["ok"], report)
+        asked = [tuple(rest[0]) for name, *rest in session.calls
+                 if name == "setSpecific" and rest]
+        for pair in (("Sport", "Baseball"), ("Season", "1967"),
+                     ("Year", "1967"), ("Set", "1967 O-Pee-Chee"),
+                     ("Manufacturer", "O-Pee-Chee"),
+                     ("Brand", "O-Pee-Chee")):
+            self.assertIn(pair, asked)
+        self.assertEqual(report["counts"]["specifics"], len(asked))
+        self.assertEqual(report["counts"]["specifics_wanted"], len(asked))
+        details = [s for s in report["steps"] if s["name"] == "details"]
+        self.assertTrue(details and details[0]["ok"], report["steps"])
+        self.assertIn("%d of %d specifics" % (len(asked), len(asked)),
+                      details[0]["detail"])
+
+    def test_a_title_the_page_refuses_is_left_for_the_seller(self):
+        responses = {"ready": {"ready": True},
+                     "inVariations": True,
+                     "ensureAttribute": {"ok": True},
+                     "addValue": {"ok": True},
+                     "toGrid": {"ok": True},
+                     "setCell": {"ok": True},
+                     "setListingTitle": {"ok": False,
+                                         "reason": "no title box on the page"},
+                     "fileInput": '[data-ac-mark="ac9"]',
+                     "commit": {"ok": True, "clicked": "Apply"}}
+        report, _session, _folder = self.run_fill(responses, photos=False,
+                                                  title="A Title For Cards")
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"], "")
+        self.assertEqual(report["counts"]["title"], 0)
+        self.assertTrue(any("listing title" in item
+                            for item in report["manual"]), report["manual"])
+        details = [s for s in report["steps"] if s["name"] == "details"]
+        self.assertTrue(details and not details[0]["ok"], report["steps"])
+        self.assertIn("title left for you", details[0]["detail"])
 
     def test_the_summary_of_a_failed_run_points_at_the_trace(self):
         responses = {"ready": {"ready": True}, "inVariations": True,
@@ -1587,6 +1698,11 @@ FIXTURE = """<!doctype html>
 <button id="editVars" aria-label="Edit variations">Edit variations</button>
 <button id="listItem">List item</button>
 <input id="customLabel" placeholder="Custom label (SKU)">
+<input id="listingTitle" type="text" maxlength="80" aria-label="Listing title" value="Old template title 1968">
+<label for="spec-sport">Sport</label><input id="spec-sport" type="text" value="">
+<label for="spec-season">Season</label><input id="spec-season" type="text" value="">
+<label for="spec-cardset">Card Set</label><input id="spec-cardset" type="text" value="">
+<textarea id="listingDesc" aria-label="Description" rows="3">44 authentic 1968 O-Pee-Chee Baseball Cards. Select one card or several for combined shipping!</textarea>
 <div id="editor" role="dialog" hidden>
   <h2>Edit variations</h2>
   <label for="attrName">Variation name</label>
@@ -2996,6 +3112,57 @@ function assert(condition, what) {
          + " hits=" + hits.length
          + " fin2mark=" + (fin2.getAttribute("data-ac-mark") || "-"));
   finWrap.remove();
+
+  //  3.90: the listing form's own sections - the title the builder
+  //  gave, the item specifics this run shares, and the description's
+  //  sentence with this run's count, year, brand and sport.
+  const tRes = ac.setListingTitle("1967 O-Pee-Chee Baseball Cards - 3 cards");
+  assert(tRes && tRes.ok &&
+         tRes.value === "1967 O-Pee-Chee Baseball Cards - 3 cards",
+         "the title box took the text: " + JSON.stringify(tRes));
+  assert(document.getElementById("listingTitle").value ===
+         "1967 O-Pee-Chee Baseball Cards - 3 cards",
+         "the title landed in the box on the page");
+  const scan = ac.formScan();
+  assert(scan && typeof scan.title === "string" &&
+         scan.title.indexOf("1967") === 0,
+         "formScan reads the title as it stands: " +
+         JSON.stringify(scan && scan.title));
+  assert(Array.isArray(scan.entries) &&
+         scan.entries.some(function (e) { return e.label === "Sport"; }) &&
+         scan.entries.some(function (e) { return e.label === "Card Set"; }),
+         "formScan lists the labelled entries: " +
+         JSON.stringify(scan && scan.entries));
+  assert(scan.description === true, "formScan sees the description");
+  const spRes = ac.setSpecific("Sport", "Baseball");
+  assert(spRes && spRes.ok &&
+         document.getElementById("spec-sport").value === "Baseball",
+         "the Sport entry took the value: " + JSON.stringify(spRes));
+  const csRes = ac.setSpecific("Card Set", "1967 O-Pee-Chee");
+  assert(csRes && csRes.ok &&
+         document.getElementById("spec-cardset").value === "1967 O-Pee-Chee",
+         "Card Set matched by its own words: " + JSON.stringify(csRes));
+  const missRes = ac.setSpecific("League", "MLB");
+  assert(missRes && missRes.ok === false &&
+         /no entry/.test(missRes.reason || ""),
+         "an entry the form does not show is not guessed: " +
+         JSON.stringify(missRes));
+  const dRes = ac.rewriteDescription(3, "1967", "O-Pee-Chee", "Baseball");
+  assert(dRes && dRes.ok && dRes.changed,
+         "the description sentence was rewritten: " + JSON.stringify(dRes));
+  const descNow = document.getElementById("listingDesc").value;
+  assert(descNow.indexOf("3 authentic 1967 O-Pee-Chee Baseball Cards") === 0,
+         "count, year, brand and sport are in place: " + descNow);
+  assert(descNow.indexOf("Select one card or several for combined shipping!") >= 0,
+         "the rest of the sentence stayed");
+  document.getElementById("listingDesc").value =
+      "9 authentic 1966 Topps Football Cards. Another line entirely.";
+  const dRes2 = ac.rewriteDescription(7, "", "", "");
+  assert(dRes2 && dRes2.ok && dRes2.changed &&
+         document.getElementById("listingDesc").value.indexOf(
+             "7 authentic 1966") === 0,
+         "without year, brand and sport only the count changes: " +
+         JSON.stringify(dRes2));
 
   //  The page keeps the combinations the template had until it is told to
   //  rebuild them from the values just entered (report-15): "Update
