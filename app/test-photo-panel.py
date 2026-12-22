@@ -2549,6 +2549,147 @@ def test_images_are_offered_a_home():
     shutil.rmtree(folder, ignore_errors=True)
 
 
+STOCK_ITEMS = [
+    {"id": 42, "name": "1989 O-Pee-Chee Wayne Gretzky #1 EX-MT 6",
+     "sku": "SKU-1", "status": "publish", "stock_status": "instock",
+     "manage_stock": True, "stock_quantity": 2,
+     "images": [{"id": 5, "src": "https://shop.example/u/gretzky-front.webp"}]},
+    {"id": 77, "name": "1973-74 O-Pee-Chee Guy Lafleur #112 EX",
+     "sku": "SKU-77", "status": "publish", "stock_status": "instock",
+     "manage_stock": True, "stock_quantity": 5,
+     "images": [{"id": 8, "src": "https://shop.example/u/lafleur-front.webp"}]},
+    #  Sold out: not a card whose photos anyone needs to replace today, and
+    #  the website would not return it to an in-stock read anyway.
+    {"id": 78, "name": "1989 O-Pee-Chee Mario Lemieux #210",
+     "sku": "SKU-78", "status": "publish", "stock_status": "outofstock",
+     "manage_stock": True, "stock_quantity": 0, "images": []},
+]
+
+
+def test_the_stock_search():
+    print()
+    print("== 35. any card in stock is found from a name half remembered ==")
+    folder = Path(tempfile.mkdtemp(prefix="photo-find-panel-"))
+    install_plugin("1.0.16", folder / "plugin")
+    sheet = make_sheet(folder / "Scan-1.jpg", blanks=(2, 9))
+    app = FakeApp(folder)
+    reads = []
+
+    def read_catalogue(get, site, key, secret, **rest):
+        reads.append(site)
+        return [dict(item) for item in STOCK_ITEMS]
+
+    parent = FakeWidget()
+    UPLOADED.clear()
+    with patch.object(gui, "has_woo_credentials", lambda path=None: True), \
+            patch.object(gui, "read_woo_credentials",
+                         lambda path=None: ("https://shop.example", "ck", "cs")), \
+            patch.object(gui, "read_wordpress_credentials",
+                         lambda path=None: ("https://shop.example", "owner",
+                                            "pw")), \
+            patch.object(gui.photo_find, "read_catalogue", read_catalogue), \
+            patch.object(gui, "in_background", run_synchronously), \
+            patch.object(gui.woo_media, "replace_product_photos",
+                         capture_upload):
+        gui.build_newphotos(parent, app)
+        widgets = list(parent.walk())
+        frame = next(w for w in widgets
+                     if w._kw.get("text") == "Any card in stock")
+        term = next(w._kw["textvariable"] for w in frame.walk()
+                    if w._kw.get("textvariable") is not None)
+        listing = next(w for w in frame.walk() if w._kw.get("height") == 8)
+        search = next(w for w in frame.walk()
+                      if w.cget("text") == "Search the stock...")
+        again = next(w for w in frame.walk()
+                     if w.cget("text") == "Read the stock again")
+        pick = next(w for w in frame.walk()
+                    if w.cget("text") == "Replace this card's photos...")
+
+        _BOX.shown[:] = []
+        search.invoke()
+        check("an empty box asks which card instead of reading the shop",
+              any("Which card?" in str(shown[1]) for shown in _BOX.shown),
+              str(_BOX.shown))
+        check("and nothing was read", reads == [], str(reads))
+
+        term.set("gretzy")
+        search.invoke()
+        check("the catalogue is read the first time", len(reads) == 1,
+              str(reads))
+        check("the misspelt name still finds the card",
+              bool(listing.items) and "Gretzky" in listing.items[0],
+              str(listing.items))
+        check("its SKU and what is left are on the same line",
+              bool(listing.items) and "SKU-1" in listing.items[0]
+              and "2 left" in listing.items[0], str(listing.items))
+        check("a sold-out card is never offered",
+              all("Lemieux" not in item for item in listing.items),
+              str(listing.items))
+
+        term.set("lafleur")
+        search.invoke()
+        check("a second search of the same sitting reads nothing again",
+              len(reads) == 1, str(reads))
+        check("and finds the other card",
+              bool(listing.items) and "Lafleur" in listing.items[0],
+              str(listing.items))
+
+        again.invoke()
+        check("Read the stock again goes back to the shop", len(reads) == 2,
+              str(reads))
+
+        #  Picking a card and pressing the button is the same replacement the
+        #  card-name box starts: front and back, saved as one pair, sent on.
+        listing.selection_set(0)
+        asked = []
+
+        def ask(title, *a, **k):
+            asked.append(title)
+            return title == "Replace the CanadianShopper photos?"
+
+        _BOX.askyesno = ask
+        _BOX.askyesnocancel = lambda title, *a, **k: (asked.append(title),
+                                                      False)[1]
+        _DIALOG.askopenfilenames = lambda **k: (str(sheet),)
+        _DIALOG.askopenfilename = lambda **k: str(sheet)
+
+        def first_button(window):
+            for w in window.walk():
+                if w.cget("text") == "Use this image":
+                    w.invoke()
+                    return
+            window.destroy()
+
+        PICKER["press"] = first_button
+        with patch.object(gui, "ProgressWindow", ProgressRecorder):
+            pick.invoke()
+
+        files = sorted(p.name for p in (folder / "replacements").glob("*.webp"))
+        check("the picked card's front and back are saved as one pair",
+              len(files) == 2 and files[0].replace("-back", "-front") in files,
+              str(files))
+        check("both pictures reach the plugin",
+              flag(replace_args(app), "--front") and
+              flag(replace_args(app), "--back"), str(replace_args(app)))
+        check("and the same pair is uploaded to the website",
+              len(UPLOADED) == 1 and UPLOADED[0]["front"] and
+              UPLOADED[0]["back"], str(UPLOADED))
+        find = next(w for w in parent.walk()
+                    if w.cget("text") == "Find the card...")
+        card_box = next(w._kw["textvariable"] for w in find.parent.walk()
+                        if w._kw.get("textvariable") is not None)
+        check("the card being worked on is written in Step 3's box",
+              "Lafleur" in (card_box.get() or ""), str(card_box.get()))
+        check("while the search box keeps what was typed there",
+              term.get() == "lafleur", str(term.get()))
+        check("the panel says which card it is replacing",
+              any("Lafleur" in str(line) for _tag, line in app.lines),
+              str(app.lines[-3:]))
+        _BOX.askyesno = lambda *a, **k: False
+
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 def third_sheet(folder):
     return make_sheet(folder / "Scan-3.jpg", blanks=(2, 9))
 
@@ -2591,6 +2732,7 @@ def main():
     test_empty_sheet()
     test_website_first()
     test_images_are_offered_a_home()
+    test_the_stock_search()
     print()
     if FAIL:
         print("FAILED %d   PASSED %d" % (FAIL, PASS))

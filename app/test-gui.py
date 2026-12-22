@@ -801,11 +801,23 @@ def main():
     entries = [w for w in walk(card_row) if isinstance(w, gui.ttk.Entry)]
     check("the photos panel takes a card name or SKU",
           len(entries) == 1, str(entries))
-    check("the order number for the photo queue has its own entry",
+    #  Three boxes: the order number for the queue, the stock search, and the
+    #  card name beside Find. A card nobody ordered is found in the stock
+    #  search, so it needs a box of its own rather than sharing either.
+    stock_row = find_button(app, "Search the stock...").master
+    check("the stock search takes a card's name or SKU",
+          len([w for w in walk(stock_row) if isinstance(w, gui.ttk.Entry)]) == 1,
+          str([w for w in walk(stock_row) if isinstance(w, gui.ttk.Entry)]))
+    check("the order number, the stock search and the card name are three "
+          "entries",
           len([w for w in walk(tasks_frame(app))
-               if isinstance(w, gui.ttk.Entry)]) == 2,
+               if isinstance(w, gui.ttk.Entry)]) == 3,
           str(len([w for w in walk(tasks_frame(app))
                    if isinstance(w, gui.ttk.Entry)])))
+    check("the in-stock catalogue can be read again",
+          find_button(app, "Read the stock again") is not None)
+    check("a card found in stock can have its photos replaced",
+          find_button(app, "Replace this card's photos...") is not None)
     check("the queue can be built from this panel",
           find_button(app, "Build the queue from this order...") is not None)
     check("the queue offers to start the order again",
