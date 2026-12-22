@@ -77,6 +77,29 @@ for the listing step, which is a different job with a different answer.
 No filename is ever shown as the thing to reason about. It stays available as
 a tooltip for support, not as a decision.
 
+### What the plain search is today
+
+The plain search is built: **Any card in stock**, under the order queue in the
+photo panel, backed by `app/photo_find.py`. The in-stock catalogue is read once
+per sitting (published, in-stock cards, a page at a time) and every later search
+of that sitting is scored on this computer, so a misspelling costs nothing. Four
+rules make it useful rather than noisy:
+
+- **Every word has to land.** A two-word search explains both words, so
+  `jeter 92` is one card rather than every Jeter in the shop.
+- **A number is that number.** 12 never finds 112, while the 1973 folded into
+  `OPC1973-74-112` still answers `1973`.
+- **Close is good enough.** A word typed in part or with the letters in the
+  wrong order still finds the card (`gretzy`, `opc 112`), which the website's
+  own product search cannot do.
+- **Only cards that can be bought.** A card at zero, or a draft, is not a card
+  whose photos anyone needs today.
+
+The list itself carries the name, the SKU and what is left of it, not a picture:
+the photo that confirms the card is the one the review window already shows, the
+product's own current photos beside the new pair, before anything is written.
+The picture is what confirms the card; the spelling never is.
+
 ## Is this possible on Linux?
 
 Yes. The pictures are the easy part: Pillow is already a dependency, and the

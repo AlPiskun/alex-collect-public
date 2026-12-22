@@ -56,6 +56,7 @@ ORDER = [
     "test-process-utils.py",
     "test-photo-replace.py",
     "test-photo-queue.py",
+    "test-photo-find.py",
     "test-photo-assign.py",
     "test-photo-sheets.py",
     "test-photo-pictures.py",

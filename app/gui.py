@@ -47,6 +47,7 @@ from plugin_manager import (PluginError, PluginManager,
 from process_utils import no_window_kwargs
 import image_store
 import photo_assign
+import photo_find
 import photo_pick
 import photo_pool
 import photo_queue
@@ -87,7 +88,7 @@ from user_settings import (default_scan_dir, has_woo_credentials,
                            restrict_file_permissions, site_admin_url,
                            sync_site_url_to_woo_keys)
 
-VERSION = "3.91"
+VERSION = "3.92"
 
 DEFAULT_SCAN_DIR = default_scan_dir()
 APP_NAME = "Alex Collect Control Panel"
@@ -2510,6 +2511,9 @@ TOOLTIPS = {
     # -- photos -----------------------------------------------------------
     "Replace card photos": "Open the photo panel: find the card and replace its pictures",
     "Find the card...": "Look the card up on the store and start the replacement",
+    "Search the stock...": "Read every in-stock card on the website once and list the ones that answer what was typed - a misspelling, a card number, part of a name or a SKU",
+    "Read the stock again": "Throw the remembered in-stock list away and read it from the website again, for cards added since the first search",
+    "Replace this card's photos...": "Take the card selected in this list and choose its new front and back pictures, the same way the order's cards are done",
     "Add sheets...": "Load the scan sheets for this sitting; they stay loaded for the next card too",
     "Build the queue from this order...": "Read an order and list the cards that sold but can still be bought, nine at a time",
     "Move up": "Move the selected card up in this sitting, to match the order the scan holds them",
@@ -16664,6 +16668,9 @@ def build_newphotos(parent, app):
 
     keys_file = BASE / "woo-keys.txt"
     term = tk.StringVar(master=box)
+    #  The stock search's own box: what is typed there is a card to find, not
+    #  a card that has already been found, so the two never share a variable.
+    stock_term = tk.StringVar(master=box)
     sheets_text = {"label": None}     # set once the strip is built below
     hint = ttk.Label(notes, text="", style="Dim.TLabel", wraplength=760,
                      justify="left")
@@ -18457,6 +18464,138 @@ def build_newphotos(parent, app):
                 return
         replace(query, product)
 
+    # -- any card in stock, by a name that is half remembered -----------------
+    #  An order's nine are not the only cards that need new photographs: one
+    #  picked up at a show, or a listing whose scan came out wrong, is found by
+    #  what the seller remembers of it - and remembering it with the letters in
+    #  the wrong order found nothing at all, because the website's own search
+    #  only answers a title spelled the way the title is spelled. So the
+    #  in-stock catalogue is read once and searched here: a misspelling still
+    #  finds the card, every word typed has to land on it, and the search costs
+    #  nothing after the first one of a sitting.
+    find_cache = getattr(app, "photo_find_cache", None)
+    if not isinstance(find_cache, dict):
+        #  Kept on the app, like the pool and the sitting: the tab is rebuilt
+        #  when it is opened again, and re-reading a few thousand cards each
+        #  time would make the second search of a sitting the slowest one.
+        find_cache = {"site": "", "catalogue": [], "rows": [], "busy": False,
+                      "query": "", "said": ""}
+        app.photo_find_cache = find_cache
+    find_widgets = {}
+
+    def say_found(text):
+        find_cache["said"] = str(text or "")
+        label = find_widgets.get("text")
+        if label is not None:
+            label.configure(text=find_cache["said"])
+
+    def draw_found():
+        """Draw the cards found so far, from what the sitting remembers."""
+        listing_widget = find_widgets.get("list")
+        if listing_widget is not None:
+            listing_widget.delete(0, "end")
+            for row in find_cache.get("rows") or []:
+                listing_widget.insert("end", photo_find.describe(row))
+        label = find_widgets.get("text")
+        if label is not None:
+            label.configure(text=find_cache.get("said") or "")
+
+    def found_rows(said=None):
+        """Show the results, and say what the list is when it is empty."""
+        rows = list(find_cache.get("rows") or [])
+        draw_found()
+        query = find_cache.get("query") or ""
+        say_found(said or photo_find.summary(
+            rows, query, len(find_cache.get("catalogue") or [])))
+        #  What pressing Replace will do next, said before it is pressed.
+        if rows:
+            status("%d card%s can be replaced from this list. Pick one, then "
+                   "press Replace this card's photos."
+                   % (len(rows), "" if len(rows) == 1 else "s"))
+        else:
+            status("Nothing in stock answers that search; the sheets are "
+                   "still loaded, so another card is one search away.")
+
+    def search_stock(again=False):
+        """Find in-stock cards from a half-remembered name or SKU."""
+        query = str(stock_term.get() or "").strip()
+        if not photo_find.words(query):
+            messagebox.showinfo(
+                "Which card?",
+                "Type part of the card's name, its SKU or its card number. A "
+                "misspelling is fine - that is what this search is for.",
+                parent=app)
+            return
+        site, key, secret = read_woo_credentials(keys_file)
+        if not (site and key and secret):
+            if ask_for_keys():
+                return
+            return
+        cached = list(find_cache.get("catalogue") or [])
+        if cached and find_cache.get("site") == site and not again:
+            find_cache["query"] = query
+            find_cache["rows"] = photo_find.search(cached, query)
+            found_rows()
+            return
+
+        if find_cache.get("busy"):
+            #  Two presses of Search must not mean two reads of the shop.
+            status("Still reading the in-stock catalogue; the list arrives "
+                   "when it is read.")
+            return
+        find_cache.update({"query": query, "rows": [], "busy": True})
+        say_found("Reading every in-stock card on %s - the first search of a "
+                  "sitting takes a minute or two." % site)
+        status("Reading the in-stock catalogue from %s ..." % site)
+
+        def arrived(catalogue, error):
+            find_cache["busy"] = False
+            if error is not None:
+                find_cache["rows"] = []
+                say_found("The stock could not be read: %s" % error)
+                messagebox.showwarning(
+                    "The stock could not be read",
+                    "%s\n\nOnly cards the shop says are in stock are offered, "
+                    "so nothing is guessed at. Check the keys in woo-keys.txt "
+                    "and search again." % error, parent=app)
+                return
+            find_cache.update({"site": site, "catalogue": catalogue,
+                               "rows": photo_find.search(catalogue, query)})
+            found_rows()
+            app.console_line(
+                "%d in-stock card%s read from %s; %d answer %r." % (
+                    len(catalogue), "" if len(catalogue) == 1 else "s", site,
+                    len(find_cache["rows"]), query), "dim")
+
+        in_background(
+            app, lambda: photo_find.read_catalogue(woo_get, site, key, secret),
+            arrived)
+
+    def replace_found():
+        """Replace the picked card's front and back, the usual way."""
+        rows = list(find_cache.get("rows") or [])
+        listing_widget = find_widgets.get("list")
+        picked = listing_widget.curselection() if listing_widget else ()
+        if not rows or not picked:
+            messagebox.showinfo(
+                "Pick a card first",
+                "Search the stock, then select the card whose photos need "
+                "replacing.", parent=app)
+            return
+        chosen = rows[min(int(picked[0]), len(rows) - 1)]
+        query = chosen.get("name") or find_cache.get("query") or ""
+        #  The name goes into Step 3's box as well: the card being worked on
+        #  is then written where the panel already says it is, whether it came
+        #  from an order or from this search.
+        term.set(query)
+        app.console_line(
+            "Replacing the photos of %s%s." % (
+                query, (" [%s]" % chosen["sku"]) if chosen.get("sku") else ""),
+            "ok")
+        #  The same path the name box takes, so the front and the back are
+        #  chosen, saved as one pair, uploaded and wired exactly once.
+        replace(query, chosen["product"])
+
     #  Three steps, numbered, in the order the work happens. The panel used to
     #  read as one pile of controls - an order queue, a sheets row, a name box
     #  - with nothing saying which came first or what to do after the scans
@@ -18464,9 +18603,10 @@ def build_newphotos(parent, app):
     #  still ahead of you says so in one line under its own heading.
     ttk.Label(box, text="Step 1 of 3 - the cards",
               font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
-    ttk.Label(box, text="An order's nine, or one card by its name or SKU. "
-              "Either way the pictures come next.", style="Dim.TLabel",
-              wraplength=780, justify="left").pack(anchor="w")
+    ttk.Label(box, text="An order's nine, or any card in stock found by a "
+              "name you only half remember. Either way the pictures come "
+              "next.", style="Dim.TLabel", wraplength=780,
+              justify="left").pack(anchor="w")
 
     #  Which cards are being photographed: an order's queue, nine at a time.
     #  This is the first question of a sitting - the cards come before the
@@ -18506,6 +18646,41 @@ def build_newphotos(parent, app):
     queue_widgets["text"] = ttk.Label(move_row, text="", style="Dim.TLabel",
                                       wraplength=520, justify="left")
     queue_widgets["text"].pack(side="left", padx=(10, 0))
+
+    #  The other way into a card: anything the shop holds in stock, found by a
+    #  name that is only half remembered. It sits under the order's nine
+    #  because both answer the same question - which card is on the table - and
+    #  the sheets in Step 2 serve either of them.
+    stock = ttk.LabelFrame(box, text="Any card in stock", padding=(6, 3))
+    stock.pack(fill="x", pady=(0, 6))
+    stock_row = ttk.Frame(stock)
+    stock_row.pack(fill="x")
+    ttk.Label(stock_row, text="Card name, SKU or number:").pack(side="left")
+    stock_entry = ttk.Entry(stock_row, textvariable=stock_term, width=34)
+    stock_entry.pack(side="left", padx=6)
+    stock_entry.bind("<Return>", lambda _event: search_stock())
+    find_widgets["search"] = ttk.Button(
+        stock_row, text="Search the stock...", command=search_stock)
+    find_widgets["search"].pack(side="left")
+    find_widgets["again"] = ttk.Button(
+        stock_row, text="Read the stock again",
+        command=lambda: search_stock(again=True))
+    find_widgets["again"].pack(side="left", padx=6)
+
+    find_widgets["list"] = tk.Listbox(stock, height=8, exportselection=False,
+                                      activestyle="none")
+    find_widgets["list"].pack(fill="x", pady=(4, 2))
+    find_widgets["list"].bind(
+        "<Double-Button-1>", lambda _event: replace_found())
+    stock_actions = ttk.Frame(stock)
+    stock_actions.pack(fill="x")
+    find_widgets["replace"] = ttk.Button(
+        stock_actions, text="Replace this card's photos...",
+        command=replace_found)
+    find_widgets["replace"].pack(side="left")
+    find_widgets["text"] = ttk.Label(stock_actions, text="", style="Dim.TLabel",
+                                     wraplength=560, justify="left")
+    find_widgets["text"].pack(side="left", padx=(10, 0))
 
     #  Sheets next: this is where the images come from, the way the pipeline
     #  starts from the scans rather than from a card name.
@@ -18614,6 +18789,7 @@ def build_newphotos(parent, app):
     hint.pack(anchor="w", pady=(2, 0))
     describe_what_follows()
     refresh_queue()
+    draw_found()
     refresh_sheets()
 
 

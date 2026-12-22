@@ -1,4 +1,4 @@
-Alex Collect 3.91 — public core package
+Alex Collect 3.92 — public core package
 
 Root:
   LICENSE                         MIT license for the core
@@ -31,6 +31,13 @@ app/:
   browser_utils.py                installed-browser detection and page launching
   process_utils.py                hides child console windows on Windows
   photo_replace.py                sheet split, blank-slot and replacement naming
+  photo_find.py                   any card in stock, found from a name
+                                   only half remembered: the in-stock
+                                   catalogue read once and searched here,
+                                   so a misspelling, a part of a name, a
+                                   set, a card number or a SKU still finds
+                                   the card - and only cards that can be
+                                   bought are offered
   photo_pick.py                   the replacement pictures a seller picked:
                                    what a chosen file is - a scan of nine
                                    cards cut into nine slots, or one card
