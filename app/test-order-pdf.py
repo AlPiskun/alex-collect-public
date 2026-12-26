@@ -894,7 +894,13 @@ def test_tracking_pdf():
           pdf_writer.read_links(via_panel["path"]))
 
     #  Without a tracking number: no link rectangles, no blue ink, no annotations.
-    bare = order_pdf.document(quote=quote, order=order_for(quote))
+    method = "Oversized Letter Mail"
+    bare = order_pdf.document(quote=quote, order=order_for(
+        quote, total="16.50", shipping_total="3.50",
+        shipping_lines=[{"method_title": method, "total": "3.50"}]))
+    check("the untracked sheet keeps the custom shipping method and charge",
+          method in bare["shipping_label"] and bare["shipping"] == 3.5,
+          (bare["shipping_label"], bare["shipping"]))
     bare_links = {}
     bare_pages, _counts = order_pdf.build_pages(bare, dpi=dpi, links=bare_links)
     bare_info = order_pdf.render(bare, root / "untracked.pdf", dpi=dpi)
