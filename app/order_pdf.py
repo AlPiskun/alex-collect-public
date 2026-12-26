@@ -969,7 +969,8 @@ def trackings_from_order(order):
 def _tracking_for_document(document):
     """Tracking entries for the layout; ``document()`` already computed them."""
     stored = document.get("tracking_items")
-    if isinstance(stored, list) and stored:
+    # An empty list means no tracking; sheet shipping is a charge, not an address.
+    if isinstance(stored, list):
         records = []
         for item in stored:
             if not isinstance(item, dict):
