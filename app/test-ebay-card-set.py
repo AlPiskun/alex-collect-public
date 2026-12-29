@@ -161,6 +161,50 @@ class CardSetTests(unittest.TestCase):
         progress.stop.assert_called_once_with()
         button.configure.assert_called_with(state='normal')
 
+    #  The value a buyer picks from eBay's variation menu. eBay cuts one at
+    #  fifty characters rather than refusing it, so the choices are built to
+    #  fit, from the card's own pieces, and no two are the same.
+    LONG_TITLE = '1969-70 O-Pee-Chee Bobby Rousseau #9 Montreal Canadiens'
+
+    def test_a_card_choice_is_the_number_player_grade_and_team(self):
+        row = sets.card({'id': 3, 'name': self.LONG_TITLE, 'price': '9',
+                         'stock_quantity': 1})
+        self.assertEqual(row['label'], '#9 Bobby Rousseau Montreal Canadiens')
+        self.assertEqual(row['title'], self.LONG_TITLE)
+        self.assertLessEqual(len(row['label']), sets.card_words.VARIATION_LIMIT)
+
+    def test_normalize_shortens_a_choice_ebay_would_cut(self):
+        row = {'label': self.LONG_TITLE, 'price': '2', 'quantity': 1}
+        self.assertEqual(sets.normalize([row]), 1)
+        self.assertEqual(row['label'], '#9 Bobby Rousseau Montreal Canadiens')
+
+    def test_normalize_leaves_a_choice_that_already_fits(self):
+        row = {'label': 'My own choice', 'title': self.LONG_TITLE,
+               'price': '2', 'quantity': 1}
+        self.assertEqual(sets.normalize([row]), 0)
+        self.assertEqual(row['label'], 'My own choice')
+
+    def test_normalize_numbers_two_choices_that_would_be_one(self):
+        rows = [{'label': self.LONG_TITLE, 'price': '1', 'quantity': 1},
+                {'label': self.LONG_TITLE, 'price': '1', 'quantity': 1}]
+        self.assertEqual(sets.normalize(rows), 2)
+        self.assertEqual([row['label'] for row in rows],
+                         ['#9 Bobby Rousseau Montreal Canadiens',
+                          '#9 Bobby Rousseau Montreal Canadiens (2)'])
+        self.assertEqual(len({row['label'] for row in rows}), 2)
+
+    def test_validate_refuses_a_choice_ebay_would_cut(self):
+        rows = [dict(self.rows[0]), dict(self.rows[1], label='x' * 51)]
+        with self.assertRaisesRegex(ValueError, '50 characters or fewer'):
+            sets.render('title', '', rows)
+
+    def test_the_handoff_page_shows_the_title_beside_a_short_choice(self):
+        row = sets.card({'id': 4, 'name': self.LONG_TITLE, 'price': '9',
+                         'stock_quantity': 1})
+        page = sets.render('My set', '', [row, self.rows[1]])
+        self.assertIn('#9 Bobby Rousseau Montreal Canadiens', page)
+        self.assertIn(self.LONG_TITLE, page)     # the card it stands for
+
     def test_unknown_stock_is_not_invented(self):
         self.assertIsNone(sets.card({'name': 'X'})['quantity'])
 

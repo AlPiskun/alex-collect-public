@@ -619,6 +619,17 @@ class PlanTests(unittest.TestCase):
         missing[1]["price"] = ""
         with self.assertRaisesRegex(ValueError, "price"):
             af.check_rows(missing)
+        #  eBay cuts a variation value at fifty characters rather than refusing
+        #  it, and two cards cut at the same place become one value: a run
+        #  stops before it types a choice the seller cannot get back.
+        cut = sample_rows(2)
+        cut[1]["label"] = "1969-70 O-Pee-Chee Bobby Rousseau #9 Montreal Canadiens"
+        self.assertGreater(len(cut[1]["label"]), af.card_words.VARIATION_LIMIT)
+        with self.assertRaisesRegex(ValueError, "at most 50 characters"):
+            af.check_rows(cut)
+        exact = sample_rows(2)
+        exact[1]["label"] = "x" * af.card_words.VARIATION_LIMIT
+        af.check_rows(exact)          # exactly the limit is still a value eBay keeps
 
     def test_photo_plan_takes_two_http_photos_per_card(self):
         rows = sample_rows(2)

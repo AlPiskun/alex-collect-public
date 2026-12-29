@@ -223,14 +223,81 @@ def _grade_at_end(text):
     return found
 
 
-def grade_from_title(title):
-    """The grade a title states at its end, cleaned ("EX-MT 6"), or ""."""
-    match = _grade_at_end(title)
-    if not match:
-        return ""
+def _grade_text(match):
+    """One grade match as this app writes it: "EX-MT 6", "VG-EX 4", "NM 7"."""
     label = re.sub(r"\s+", "-", match.group(1).strip().upper())
     number = str(match.group(2) or "").strip()
     return ("%s %s" % (label, number)).strip() if number else label
+
+
+def grade_from_title(title):
+    """The grade a title states at its end, cleaned ("EX-MT 6"), or ""."""
+    match = _grade_at_end(title)
+    return _grade_text(match) if match else ""
+
+
+#: The words that are a grade rather than a team: a graded card names its
+#: grader and the number he gave it ("PSA 8", "BGS 9.5", "SGC 84") the way a
+#: raw title states "EX-MT 6", and neither of them belongs in a team.
+SLAB_RE = re.compile(r"\b(PSA|BGS|SGC|KSA|CGC|CSG|HGA|GMA)\s*(\d{1,2}(?:\.\d)?)\b",
+                     re.IGNORECASE)
+
+
+def _after_number(title, card_num):
+    """The words a title puts after its card number, or "" when it has none.
+
+    Every title this app writes has one shape - "1969-70 O-Pee-Chee Bobby
+    Rousseau #9 Montreal Canadiens" - so what follows the number is the card's
+    team, and sometimes its grade. A title with no number, or nothing after
+    it, has no tail at all.
+    """
+    number = str(card_num or "").strip()
+    if not number:
+        return ""
+    text = str(title or "")
+    match = re.search(r"#\s*" + re.escape(number) + r"(?!\w)", text)
+    if not match:
+        return ""
+    return text[match.end():].strip(" \t-–—,;:")
+
+
+def team_from_title(title):
+    """The club a title names, read from the words after its card number.
+
+    The team is a card's own word, written where the batch's titles put it:
+    ``1969-70 O-Pee-Chee Bobby Rousseau #9 Montreal Canadiens``. So the tail of
+    the title is read once the number is passed, less the grade a title may
+    carry there - a raw grade ("EX-MT 6") or a slab's own ("PSA 8"), neither of
+    which is a team. A title with nothing after its number names no team, and
+    none is made up for it: a guess at a club is a wrong club on a live
+    listing.
+    """
+    tail = _after_number(title, extract_card_number(title))
+    if not tail:
+        return ""
+    tail = SLAB_RE.sub(" ", tail)
+    tail = GRADE_RE.sub(" ", tail)
+    return re.sub(r"\s+", " ", tail).strip(" \t-–—,;:")
+
+
+def grade_stated(title, told=None):
+    """The grade a title states, wherever in the title it states one.
+
+    :func:`grade_from_title` reads only a grade at the *end* of a title, which
+    is where a batch writes it. A card choice reads a little wider, because it
+    says the grade only when the title really carries one: at the end, just
+    after the card number ("#12 EX-MT 6 Chicago Black Hawks"), or as a slab's
+    own ("PSA 8"). A title stating none of them has no grade.
+    """
+    told = told if told is not None else facts(title)
+    if told.get("grade"):
+        return told["grade"]
+    slab = SLAB_RE.search(str(title or ""))
+    if slab:
+        return ("%s %s" % (slab.group(1).upper(), slab.group(2))).strip()
+    tail = _after_number(title, told.get("card_num"))
+    found = GRADE_RE.search(tail) if tail else None
+    return _grade_text(found) if found else ""
 
 
 def keyword_from_title(title):
@@ -402,9 +469,10 @@ def tags_from_title(title):
 def facts(title):
     """Everything one title says about its card, and nothing it does not.
 
-    ``brand`` and ``grade`` are empty when the title names neither, ``sku`` is
-    empty when the title does not say enough to build one, and ``keyword`` is
-    the search phrase the title states - the year, the maker and the player.
+    ``brand``, ``grade`` and ``team`` are empty when the title names none of
+    them, ``sku`` is empty when the title does not say enough to build one, and
+    ``keyword`` is the search phrase the title states - the year, the maker and
+    the player.
     """
     title = str(title or "").strip()
     brand = extract_brand(title, "")
@@ -420,6 +488,7 @@ def facts(title):
         "player": player,
         "last": player.split()[-1] if player else "",
         "grade": grade,
+        "team": team_from_title(title),
         "keyword": "",
         "categories": category_names(title),
         "tags": [],
@@ -436,3 +505,120 @@ def facts(title):
                                 "last": told["last"], "grade": told["grade"],
                                 "seo_title": title})
     return told
+
+
+# ------------------------------------------------- a card choice, for eBay
+#: How many characters a variation's value - the "Card choice" a buyer picks
+#: from - may hold. eBay's own variations editor does not refuse a longer one:
+#: it cuts it, and the seller is left looking at "… Montreal Cana" with the
+#: team it named gone. Two cards cut at the same place are then one value, so a
+#: card choice is built to fit rather than left to be cut.
+VARIATION_LIMIT = 50
+
+
+def _one_line(text):
+    """One line of text, whatever whitespace was handed in."""
+    return re.sub(r"\s+", " ", str(text if text is not None else "")).strip()
+
+
+def _fit(text, limit):
+    """``text`` in at most ``limit`` characters, cut between words.
+
+    Cutting between words is the whole point: a seller's own set showed eBay's
+    cut through "Canadiens" ("... Montreal Cana"), so a card choice keeps whole
+    words and drops the rest. A single word longer than the whole limit is the
+    one case where there is no space to cut at.
+    """
+    text = _one_line(text)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    if " " in cut:
+        cut = cut[:cut.rfind(" ")]
+    return cut.strip(" \t-–—,;:")
+
+
+def variation_parts(title):
+    """The four pieces a card choice is made of: number, player, grade, team.
+
+    Only what the title states: a card with no grade in its title has no grade
+    piece, and one naming no team has no team piece. The year and the maker are
+    never pieces - every card in one set shares them, so they spend the
+    characters that tell two cards apart.
+    """
+    told = facts(title)
+    number = str(told["card_num"] or "").strip()
+    return {
+        "number": ("#" + number) if number else "",
+        "player": _one_line(told["player"]),
+        "grade": grade_stated(title, told),
+        "team": _one_line(told["team"]),
+    }
+
+
+def _unique(label, taken, limit):
+    """``label`` if nobody holds it, else the same words and " (2)", " (3)".
+
+    eBay merges two variation values that share one name, and a variation a
+    buyer cannot pick is a card the seller cannot sell, so a second card the
+    same in every piece it names is given a number of its own.
+    """
+    if label.casefold() not in taken:
+        return label
+    for number in range(2, 1000):
+        suffix = " (%d)" % number
+        head = _fit(label, limit - len(suffix)).strip(" \t-–—,;:")
+        candidate = head + suffix
+        if candidate.casefold() not in taken:
+            return candidate
+    return label
+
+
+def variation_label(title, taken=(), limit=VARIATION_LIMIT):
+    """A card choice eBay keeps whole: inside its limit, and unique.
+
+    Built from the pieces a buyer reads a card by - its number, the player, the
+    grade the title states and the team it names - in that order, so one set's
+    choices sort by card number and a card can be found in the menu.
+
+    A choice too long for eBay gives up its team first, then its grade, and
+    only then the end of the player's own name, so the cut always falls between
+    words. ``taken`` is every card choice already spoken for in this set; one
+    that is already there gets " (2)" and so on. A title that names none of the
+    four pieces is its own words, cut to fit - it is still the only thing there
+    is to tell that card from the others.
+    """
+    limit = max(1, int(limit))
+    spoken = {_one_line(value).casefold() for value in taken or ()
+              if _one_line(value)}
+    parts = variation_parts(title)
+    number, player, grade, team = (parts["number"], parts["player"],
+                                   parts["grade"], parts["team"])
+    attempts = (
+        (number, player, grade, team),
+        (number, player, grade),
+        (number, player),
+        (number,),
+    )
+    base = ""
+    for pieces in attempts:
+        text = _one_line(" ".join(piece for piece in pieces if piece))
+        if text and len(text) <= limit:
+            base = text
+            break
+    if not base:
+        #  Nothing fits whole: the longest reading, cut between words (or the
+        #  title itself when it names not one of the four pieces).
+        base = _fit(_one_line(" ".join(piece for piece in attempts[0] if piece))
+                    or _one_line(title), limit)
+    return _unique(base, spoken, limit)
+
+
+def variation_labels(titles, limit=VARIATION_LIMIT):
+    """One card choice per title, each unique among all of them, in order."""
+    labels, taken = [], set()
+    for title in titles or ():
+        label = variation_label(title, taken, limit)
+        taken.add(label.casefold())
+        labels.append(label)
+    return labels
