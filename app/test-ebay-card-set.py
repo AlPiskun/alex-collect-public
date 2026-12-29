@@ -240,4 +240,84 @@ class CardSetTests(unittest.TestCase):
     def test_unknown_stock_is_not_invented(self):
         self.assertIsNone(sets.card({'name': 'X'})['quantity'])
 
+class CustomLabelTests(unittest.TestCase):
+    """eBay refuses a set whose variations share a custom label (its SKU).
+
+    Its words are "Duplicate custom variation label." - error 21916585 - and
+    the card choices have nothing to do with it: a website that lists two
+    copies of one card, or whose SKU template leaves the grade out, hands two
+    cards the same SKU, and the whole listing is refused.
+    """
+
+    def product(self, ident, name, sku=''):
+        return {'id': ident, 'name': name, 'sku': sku, 'price': '9.99',
+                'stock_quantity': 1, 'permalink': 'https://example.com/%d' % ident,
+                'images': [{'src': 'https://example.com/%d.jpg' % ident}]}
+
+    def rows(self, *skus):
+        """Two copies of one card in a 1972-73 set, as the seller's shop has."""
+        names = ['1972-73 O-Pee-Chee #175 Noel Picard VG St. Louis Blues',
+                 '1972-73 O-Pee-Chee #175 Noel Picard EX St. Louis Blues']
+        return [sets.card(self.product(700 + index, name, sku))
+                for index, (name, sku) in enumerate(zip(names, skus))]
+
+    def test_a_website_sku_nobody_else_holds_is_left_alone(self):
+        rows = self.rows('OPC72-175-VG', 'OPC72-175')
+        self.assertEqual(sets.unique_skus(rows), 0)
+        self.assertEqual([row['sku'] for row in rows], ['OPC72-175-VG', 'OPC72-175'])
+        self.assertNotIn('sku_was', rows[0])
+
+    def test_two_cards_that_share_one_are_given_a_label_each(self):
+        rows = self.rows('OPC72-175', 'OPC72-175')
+        self.assertEqual(sets.unique_skus(rows), 1)
+        self.assertEqual(rows[0]['sku'], 'OPC72-175')          # the first keeps it
+        self.assertEqual(rows[1]['sku'], '175-EX-Noel-Picard-St-Louis-Blues')
+        self.assertEqual(rows[1]['sku_was'], 'OPC72-175')
+        self.assertEqual(len({row['sku'].casefold() for row in rows}), 2)
+
+    def test_a_card_the_website_gave_no_sku_gets_one(self):
+        rows = self.rows('', '')
+        sets.unique_skus(rows)
+        self.assertEqual([row['sku'] for row in rows],
+                         ['175-VG-Noel-Picard-St-Louis-Blues',
+                          '175-EX-Noel-Picard-St-Louis-Blues'])
+        self.assertEqual([row['sku_was'] for row in rows], ['', ''])
+
+    def test_the_same_set_is_only_made_ready_once(self):
+        rows = self.rows('OPC72-175', 'OPC72-175')
+        self.assertEqual(sets.prepare(rows), (0, 1))
+        self.assertEqual(sets.prepare(rows), (0, 0))
+        self.assertEqual(sets.prepare_note(*sets.prepare(rows)), '')
+
+    def test_every_label_fits_inside_ebay_ceiling_and_is_unique(self):
+        long_sku = 'OPC' + 'x' * 90
+        rows = self.rows(long_sku, 'OPC' + 'x' * 89 + 'y')
+        sets.unique_skus(rows)
+        for row in rows:
+            self.assertLessEqual(len(row['sku']), sets.card_words.SKU_LIMIT)
+        self.assertEqual(len({row['sku'].casefold() for row in rows}), 2)
+
+    def test_a_shared_label_is_refused_before_a_page_is_written(self):
+        rows = self.rows('OPC72-175', 'OPC72-175')
+        with self.assertRaisesRegex(ValueError, 'Duplicate custom variation label'):
+            sets.render('1972-73 O-Pee-Chee', '', rows)
+
+    def test_the_page_names_the_card_and_the_sku_it_left_behind(self):
+        rows = self.rows('OPC72-175', 'OPC72-175')
+        sets.prepare(rows)
+        page = sets.render('1972-73 O-Pee-Chee', '', rows)
+        self.assertIn("eBay's custom label: 175-EX-Noel-Picard-St-Louis-Blues", page)
+        self.assertIn("the website's SKU OPC72-175 is another card's in this set",
+                      page)
+        self.assertIn('Each card also carries a custom label (SKU) of its own', page)
+        self.assertNotIn('custom label:', page.split('article')[0])   # only that card
+
+    def test_the_builder_says_what_it_changed(self):
+        self.assertEqual(
+            sets.prepare_note(2, 1),
+            "2 card choices rebuilt to fit eBay's 50-character variation value; "
+            "1 SKU given a custom label of its own, because eBay refuses two "
+            "variations that share one")
+
+
 if __name__ == '__main__': unittest.main()

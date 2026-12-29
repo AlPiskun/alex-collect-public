@@ -88,7 +88,7 @@ from user_settings import (default_scan_dir, has_woo_credentials,
                            restrict_file_permissions, site_admin_url,
                            sync_site_url_to_woo_keys)
 
-VERSION = "3.94"
+VERSION = "3.95"
 
 DEFAULT_SCAN_DIR = default_scan_dir()
 APP_NAME = "Alex Collect Control Panel"
@@ -1467,6 +1467,20 @@ one when they do not. A card with no such note, or two cards noted alike,
 still get " (2)" instead of a value eBay would merge. A draft saved before
 any of this has its choices rebuilt when it is opened.
 
+Each card also carries a custom label of its own - eBay's *Custom label
+(SKU)* on its variation - because eBay refuses a whole multi-variation
+listing whose variations share one, and says so as "Duplicate custom
+variation label." A website that lists two copies of one card, or whose SKU
+template leaves the grade out, hands two cards the same SKU. The first keeps
+it; the next takes the SKU this app's own batch would build from the card -
+the maker and year, the number, the player, the grade - and, where the title
+does not say enough for that, the card choice itself as a SKU ("86-Ted-
+Hampson-Raw"). A card the website gave no SKU at all gets one the same way,
+and the handoff page names every card that stopped using the website's SKU so
+the seller can see which. If eBay still answers "Duplicate custom variation
+label.", the listing's own SKU - the one field the fill never touches, above
+the variations - is the same as one of the cards' and wants changing.
+
 Nothing is listed and nothing is changed - not on eBay, not on the
 website. The limit is remembered in User Settings, so both places show
 the same number.""" 
@@ -2474,7 +2488,7 @@ TOOLTIPS = {
     "Choose the cards:": "What decides which unlisted cards come first - dearest, newest, oldest, cheapest, or in the order typed below; the choice is remembered",
     "Only this category:": "Leave blank to choose from the whole catalogue; type part of a category's name (hockey) to choose only from products filed under it",
     "These cards first:": "Titles, SKUs or product ids separated by commas, in the order you want them listed - used by \u201cIn the order I type\u201d, and anything not found is named on the console",
-    "Create an eBay card set...": "Choose in-stock website cards and prepare a manual eBay variation listing handoff - each card choice is the card number, player, grade and team, built to fit eBay's 50-character value, with a bracketed note kept only to tell two cards apart; nothing is published or synced",
+    "Create an eBay card set...": "Choose in-stock website cards and prepare a manual eBay variation listing handoff - each card choice is the card number, player, grade and team, built to fit eBay's 50-character value, with a bracketed note kept only to tell two cards apart, and each card gets a custom label (SKU) of its own so eBay will not refuse the set as duplicates; nothing is published or synced",
     "Find the cards to list next": "Read your website's catalogue and your eBay active listings, keep the dearest cards that are not on eBay yet and fit under your limit, and open the Quick List page for them - nothing is listed or changed",
     "Active listings eBay allows:": "How many active listings your eBay account may hold (250 on a free store); the number of cards chosen is this minus what is already listed",
     "Open the eBay listing page": "Open your eBay active-listings page in the browser, where the readings come from and where a listing is made",

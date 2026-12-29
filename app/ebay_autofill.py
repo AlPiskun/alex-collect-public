@@ -208,7 +208,7 @@ def check_rows(rows):
     rows = list(rows or [])
     if not 2 <= len(rows) <= 250:
         raise ValueError("Choose between 2 and 250 cards.")
-    labels = set()
+    labels, skus = set(), set()
     for row in rows:
         label = squash(row.get("label"))
         if not label or label.casefold() in labels:
@@ -223,6 +223,21 @@ def check_rows(rows):
                 "longer one, and two cut alike are one value. \"%s\" is %d."
                 % (card_words.VARIATION_LIMIT, label, len(label)))
         labels.add(label.casefold())
+        sku = squash(row.get("sku"))[:card_words.SKU_LIMIT]
+        if sku and sku.casefold() in skus:
+            #  eBay's own answer to this is "Duplicate custom variation label."
+            #  and a refused listing: each variation needs a label of its own,
+            #  and a website that lists two copies of one card - or whose SKU
+            #  leaves the grade out - hands two cards the same one. The builder
+            #  gives every card its own before a run starts; this is the
+            #  backstop for a caller that has not.
+            raise ValueError(
+                "Two cards would be given the same eBay custom label (SKU) "
+                "\"%s\" - eBay answers \"Duplicate custom variation label.\" and "
+                "refuses the whole set. Each variation needs one of its own."
+                % sku)
+        if sku:
+            skus.add(sku.casefold())
         price, quantity = squash(row.get("price")), squash(row.get("quantity"))
         if not price or not quantity:
             raise ValueError("Each card needs a price and a quantity before the form is filled.")

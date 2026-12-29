@@ -185,12 +185,104 @@ def normalize(rows):
     return changed
 
 
+def _sku_choices(row):
+    """The custom labels eBay could be given for one card, best first.
+
+    The website's own SKU is the seller's address for the card, so it comes
+    first. What follows is for a card whose SKU another card in the set already
+    holds - a shop that lists two copies of one card, or a SKU template that
+    leaves the grade out, hands two cards the same one: the SKU this app's own
+    batch would have built from the card's facts, then the card's choice as a
+    SKU ("175-Noel-Picard-VG", which no other card in the set can have), and
+    last the product's id, which is what is left when a title says nothing.
+    Every one is held inside eBay's own ceiling, so two labels that differ only
+    past it are not one label by the time the page reads them.
+    """
+    own = _one_line(row.get("sku"))[:card_words.SKU_LIMIT]
+    title = _one_line(row.get("title")) or _one_line(row.get("label"))
+    batch = card_words.facts(title)["sku"] if title else ""
+    slug = card_words.sku_component(_one_line(row.get("label")) or title)
+    ident = _one_line(row.get("id"))
+    return [value[:card_words.SKU_LIMIT]
+            for value in (own, batch, slug, ("AC" + ident) if ident else "")
+            if value][:4]
+
+
+def _free_sku(base, taken):
+    """``base`` if nobody holds it, else the same with "-2", "-3" ... on it."""
+    base = (_one_line(base) or "AC")[:card_words.SKU_LIMIT]
+    if base.casefold() not in taken:
+        return base
+    for number in range(2, 1000):
+        suffix = "-%d" % number
+        head = base[:max(1, card_words.SKU_LIMIT - len(suffix))].rstrip("-_ ")
+        candidate = head + suffix
+        if candidate.casefold() not in taken:
+            return candidate
+    return base
+
+
+def unique_skus(rows):
+    """Give every card a custom label of its own: one per card, and never blank.
+
+    eBay refuses a whole listing whose variations share a custom label - its
+    own words are "Duplicate custom variation label." - and a website that
+    lists two copies of one card, or whose SKU template leaves the grade out,
+    hands two cards the same SKU. So each card keeps the website's SKU when
+    nothing else in the set holds it, and otherwise takes the next of its own
+    (see :func:`_sku_choices`). What the website said is remembered on the row,
+    so the handoff page can say which card stopped using it. Returns how many
+    were given one of their own.
+    """
+    taken, changed = set(), 0
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        choices = _sku_choices(row)
+        label = next((value for value in choices
+                      if value.casefold() not in taken), "")
+        if not label:
+            label = _free_sku(choices[0] if choices else "AC", taken)
+        taken.add(label.casefold())
+        own = _one_line(row.get("sku"))
+        if label != own:
+            changed += 1
+            row["sku_was"] = own
+            row["sku"] = label
+    return changed
+
+
+def prepare(rows):
+    """Make a set ready to be typed: one card choice and one custom label each.
+
+    Returns ``(choices_rebuilt, skus_given_their_own)``, which is what the
+    builder says on its status line - a card choice the seller should know was
+    shortened, and a SKU that is no longer the website's own.
+    """
+    return normalize(rows), unique_skus(rows)
+
+
+def prepare_note(labels, skus):
+    """The sentence the builder shows after a set is made ready for eBay."""
+    parts = []
+    if labels:
+        parts.append("%d card choice%s rebuilt to fit eBay's %d-character "
+                     "variation value"
+                     % (labels, "" if labels == 1 else "s",
+                        card_words.VARIATION_LIMIT))
+    if skus:
+        parts.append("%d SKU%s given a custom label of its own, because eBay "
+                     "refuses two variations that share one"
+                     % (skus, "" if skus == 1 else "s"))
+    return "; ".join(parts)
+
+
 def validate(title, rows):
     if not title.strip() or len(title.strip()) > 80:
         raise ValueError("Enter a listing title of 1–80 characters.")
     if not 2 <= len(rows) <= 250:
         raise ValueError("Choose between 2 and 250 cards.")
-    labels = set()
+    labels, skus = set(), set()
     for row in rows:
         label = str(row.get("label") or "").strip()
         if not label or label.casefold() in labels:
@@ -202,6 +294,16 @@ def validate(title, rows):
                 "value. \"%s\" is %d characters."
                 % (card_words.VARIATION_LIMIT, label, len(label)))
         labels.add(label.casefold())
+        sku = _one_line(row.get("sku"))[:card_words.SKU_LIMIT]
+        if sku:
+            if sku.casefold() in skus:
+                raise ValueError(
+                    "Two cards would be given the same eBay custom label (SKU) "
+                    "\"%s\" - eBay answers \"Duplicate custom variation label.\" "
+                    "and refuses the whole set. Open the draft again to give "
+                    "each card its own, or type a different SKU on the website."
+                    % sku)
+            skus.add(sku.casefold())
         try:
             price = Decimal(str(row.get("price", "")))
             qty = int(str(row.get("quantity", "")))
@@ -252,9 +354,20 @@ def render(title, text, rows, settings=None):
         full = str(row.get("title") or "").strip()
         subtitle = ('<p class="full">%s</p>' % esc(full)
                     if full and full != str(row.get("label") or "").strip() else "")
-        sections.append('<article><h2>%d. %s</h2>%s<div class="snippets">%s</div>'
+        #  eBay refuses a set whose variations share a custom label, so a card
+        #  whose website SKU another card already holds was given one of its
+        #  own. The page says so, beside the SKU, because that SKU is no longer
+        #  the one the website knows the card by.
+        was = row.get("sku_was")
+        sku_note = ""
+        if was is not None:
+            why = ("the website's SKU %s is another card's in this set" % esc(was)
+                   if _one_line(was) else "the website has no SKU for this card")
+            sku_note = ('<p class="full">eBay\'s custom label: %s - %s.</p>'
+                        % (esc(row.get("sku")), why))
+        sections.append('<article><h2>%d. %s</h2>%s%s<div class="snippets">%s</div>'
                         '<div class="images">%s</div></article>' %
-                        (number, esc(row.get('label')), subtitle,
+                        (number, esc(row.get('label')), subtitle, sku_note,
                          ''.join(snippets),
                          ''.join(pictures) or '<p>No website photos available.</p>'))
     #  What every choice is made of, said on the page that hands the set over,
@@ -266,9 +379,12 @@ def render(title, text, rows, settings=None):
                    "%d-character variation value and no two choices in this set "
                    "are the same. What a title puts in brackets is left out "
                    "unless two cards would otherwise read the same, and then it "
-                   "is what tells them apart. The table of cards is not a "
-                   "buyer-selectable variation; create each variation in eBay."
-                   "</p>" % card_words.VARIATION_LIMIT)
+                   "is what tells them apart. Each card also carries a custom "
+                   "label (SKU) of its own, because eBay refuses a set whose "
+                   "variations share one - where the website gives two cards "
+                   "the same SKU, the second takes one built from the card. The "
+                   "table of cards is not a buyer-selectable variation; create "
+                   "each variation in eBay.</p>" % card_words.VARIATION_LIMIT)
     template = template_url(settings)
     link = ('<a class="template" href="%s" target="_blank" rel="noopener">Open variations template</a>' % esc(template)
             if template else '<p>No variations template URL is set in User Settings.</p>')
@@ -421,9 +537,13 @@ def open_builder(parent, app, base, open_path):
             state['rows'].append(card(product))
         #  Two cards the same in every piece their titles state would share one
         #  card choice, and eBay merges two values with one name: the set is
-        #  numbered again as a whole, so each choice stays its own.
-        normalize(state['rows'])
+        #  numbered again as a whole, so each choice stays its own. The same
+        #  pass gives each card a custom label of its own, because eBay refuses
+        #  a set whose variations share a SKU.
+        note = prepare_note(*prepare(state['rows']))
         redraw()
+        if note:
+            status.set(note + '.')
     ttk.Button(win, text='Add selected cards ↓', command=add).pack(anchor='w', padx=10, pady=4)
     tree.pack(fill='x', padx=10)
     actions = ttk.Frame(win); actions.pack(fill='x', padx=10, pady=4)
@@ -461,18 +581,21 @@ def open_builder(parent, app, base, open_path):
             #  A draft saved before card choices were built from a card's own
             #  pieces holds whole website titles, which eBay cuts at fifty
             #  characters. Those are rebuilt here, from the title the draft
-            #  carries; a choice that already fits is left alone.
-            changed = normalize(state['rows'])
+            #  carries; a choice that already fits is left alone. Every card is
+            #  given its own custom label in the same pass.
+            note = prepare_note(*prepare(state['rows']))
             redraw()
-            status.set('Draft loaded. Recheck current website stock and prices before listing.'
-                       if not changed else
-                       'Draft loaded. %d card choice%s rebuilt to fit eBay\'s %d-'
-                       'character variation value. Recheck current website stock '
-                       'and prices before listing.'
-                       % (changed, '' if changed == 1 else 's',
-                          card_words.VARIATION_LIMIT))
+            status.set('Draft loaded. Recheck current website stock and prices '
+                       'before listing.' if not note else 'Draft loaded. %s. '
+                       'Recheck current website stock and prices before listing.'
+                       % note)
         except (OSError, ValueError, TypeError) as exc: messagebox.showerror('Open draft', str(exc), parent=win)
     def export():
+        #  The last pass before a page is written: every card choice inside
+        #  eBay's limit, every custom label its own.
+        note = prepare_note(*prepare(state['rows']))
+        if note: status.set(note + '.')
+        redraw()
         try: page = render(title.get(), '', state['rows'], app.settings)
         except ValueError as exc: messagebox.showerror('Check card set', str(exc), parent=win); return
         path = filedialog.asksaveasfilename(parent=win, defaultextension='.html', filetypes=[('HTML handoff','*.html')])
@@ -493,6 +616,12 @@ def open_builder(parent, app, base, open_path):
         while the browser is typing cannot change what is being typed, and
         the button stays down until the run reports back.
         """
+        #  The same last pass the handoff page gets, so what is typed is what
+        #  the page showed: every choice inside eBay's limit, every custom
+        #  label its own.
+        note = prepare_note(*prepare(state['rows']))
+        if note: status.set(note + '.')
+        redraw()
         try:
             validate(title.get(), state['rows'])
         except ValueError as exc:

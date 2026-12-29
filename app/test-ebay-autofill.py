@@ -631,6 +631,17 @@ class PlanTests(unittest.TestCase):
         exact[1]["label"] = "x" * af.card_words.VARIATION_LIMIT
         af.check_rows(exact)          # exactly the limit is still a value eBay keeps
 
+    def test_a_shared_custom_label_is_refused_with_ebays_own_words(self):
+        #  eBay's answer to two variations holding one SKU is "Duplicate custom
+        #  variation label." and a refused listing, so a run stops first.
+        shared = sample_rows(2)
+        shared[1]["sku"] = shared[0]["sku"].lower()
+        with self.assertRaisesRegex(ValueError, "Duplicate custom variation label"):
+            af.check_rows(shared)
+        no_sku = sample_rows(2)
+        no_sku[1]["sku"] = ""
+        af.check_rows(no_sku)             # eBay fills a missing one in itself
+
     def test_photo_plan_takes_two_http_photos_per_card(self):
         rows = sample_rows(2)
         rows[0]["images"] = ["not-a-url", "https://example.com/only.jpg",
