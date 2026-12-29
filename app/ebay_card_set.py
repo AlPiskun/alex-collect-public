@@ -144,28 +144,44 @@ def normalize(rows):
     """Give every row the card choice eBay keeps: short enough, and unique.
 
     A draft saved before card choices were built from a card's own pieces
-    holds the website's whole title, which eBay cuts at fifty characters - and
-    two of those titles can be cut to the same words, which eBay merges into
-    one value. Only a row that breaks the rule is rebuilt, from the title the
-    draft carries (or from the label itself when it is an older draft without
-    one), so a card choice a person typed and that already fits is left exactly
-    as it is. Returns how many were rebuilt.
+    holds the website's whole title as each choice, which eBay cuts at fifty
+    characters - and two of those titles can be cut to the same words, which
+    eBay merges into one value. Every choice in such a draft (a row with no
+    ``title`` beside it) is rebuilt from that label, and a choice in a current
+    draft is rebuilt only when it breaks the rule: too long, empty, or the same
+    as another card's. A choice a person typed and that already fits is left
+    exactly as it is. Returns how many were rebuilt.
+
+    The rows that are rebuilt are read together, because which of two cards
+    gets the words in its brackets is not the order they were added in.
     """
-    taken = set()
-    changed = 0
+    kept, broken, seen = [], [], {}
     for row in rows or ():
         if not isinstance(row, dict):
             continue
         label = _one_line(row.get("label"))
-        if (label and len(label) <= card_words.VARIATION_LIMIT
-                and label.casefold() not in taken):
-            taken.add(label.casefold())
+        if label and len(label) <= card_words.VARIATION_LIMIT:
+            seen[label.casefold()] = seen.get(label.casefold(), 0) + 1
+    for row in rows or ():
+        if not isinstance(row, dict):
             continue
-        source = _one_line(row.get("title")) or label
-        label = card_words.variation_label(source, taken)
-        row["label"] = label
-        taken.add(label.casefold())
-        changed += 1
+        label = _one_line(row.get("label"))
+        #  An old draft's label is the whole title and always goes; a current
+        #  draft's is kept unless it is too long, empty, or shared.
+        if (label and len(label) <= card_words.VARIATION_LIMIT
+                and "title" in row and seen.get(label.casefold()) == 1):
+            kept.append(label)
+            continue
+        broken.append(row)
+    changed = 0
+    if broken:
+        sources = [_one_line(row.get("title")) or _one_line(row.get("label"))
+                   for row in broken]
+        labels = card_words.variation_labels(sources, kept)
+        for row, label in zip(broken, labels):
+            if row.get("label") != label:
+                changed += 1
+            row["label"] = label
     return changed
 
 
@@ -248,9 +264,11 @@ def render(title, text, rows, settings=None):
                    "title says about the card - its number, the player, the "
                    "grade and the team - so every choice fits eBay's "
                    "%d-character variation value and no two choices in this set "
-                   "are the same. The table of cards is not a buyer-selectable "
-                   "variation; create each variation in eBay.</p>"
-                   % card_words.VARIATION_LIMIT)
+                   "are the same. What a title puts in brackets is left out "
+                   "unless two cards would otherwise read the same, and then it "
+                   "is what tells them apart. The table of cards is not a "
+                   "buyer-selectable variation; create each variation in eBay."
+                   "</p>" % card_words.VARIATION_LIMIT)
     template = template_url(settings)
     link = ('<a class="template" href="%s" target="_blank" rel="noopener">Open variations template</a>' % esc(template)
             if template else '<p>No variations template URL is set in User Settings.</p>')

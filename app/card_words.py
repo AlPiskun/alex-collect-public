@@ -243,6 +243,24 @@ SLAB_RE = re.compile(r"\b(PSA|BGS|SGC|KSA|CGC|CSG|HGA|GMA)\s*(\d{1,2}(?:\.\d)?)\
                      re.IGNORECASE)
 
 
+#: What a title puts in brackets - "(Miscut)", "(Trimmed)", "(see photos)" -
+#: is the seller's own note about the card, not the card's name: a card choice
+#: leaves it out, and only puts it back when two cards would read the same
+#: without it.
+PAREN_RE = re.compile(r"\(([^()]*)\)")
+
+
+def notes_from_title(title):
+    """The words a title puts in brackets, in order (``("Miscut",)``)."""
+    return tuple(note for note in (_one_line(part) for part
+                                   in PAREN_RE.findall(str(title or ""))) if note)
+
+
+def without_notes(text):
+    """The words a text says outside its brackets."""
+    return _one_line(PAREN_RE.sub(" ", str(text or ""))).strip(" \t-–—,;:")
+
+
 def _after_number(title, card_num):
     """The words a title puts after its card number, or "" when it has none.
 
@@ -261,23 +279,33 @@ def _after_number(title, card_num):
     return text[match.end():].strip(" \t-–—,;:")
 
 
+#: A year as a title writes it, at either end of one ("1969-70", "1991").
+_YEAR_RE = re.compile(r"\b(?:\d{4}-\d{2}|\d{4})\b")
+
+
 def team_from_title(title):
     """The club a title names, read from the words after its card number.
 
     The team is a card's own word, written where the batch's titles put it:
     ``1969-70 O-Pee-Chee Bobby Rousseau #9 Montreal Canadiens``. So the tail of
-    the title is read once the number is passed, less the grade a title may
-    carry there - a raw grade ("EX-MT 6") or a slab's own ("PSA 8"), neither of
-    which is a team. A title with nothing after its number names no team, and
-    none is made up for it: a guess at a club is a wrong club on a live
-    listing.
+    the title is read once the number is passed, less what the whole set shares
+    and what is stated elsewhere - the year and the maker ("... 1969-70
+    O-Pee-Chee" at the end of a title is the same year and maker, written
+    last), the grade ("EX-MT 6", or a slab's own "PSA 8") and the seller's
+    bracketed note ("(Miscut)"). A title with nothing else after its number
+    names no team, and none is made up for it: a guess at a club is a wrong
+    club on a live listing.
     """
     tail = _after_number(title, extract_card_number(title))
     if not tail:
         return ""
+    tail = without_notes(tail)
     tail = SLAB_RE.sub(" ", tail)
     tail = GRADE_RE.sub(" ", tail)
-    return re.sub(r"\s+", " ", tail).strip(" \t-–—,;:")
+    tail = _YEAR_RE.sub(" ", tail)
+    for _canonical, pattern in KNOWN_BRANDS:
+        tail = re.sub(r"\b" + pattern + r"\b", " ", tail, flags=re.IGNORECASE)
+    return _one_line(tail).strip(" \t-–—,;:")
 
 
 def grade_stated(title, told=None):
@@ -489,6 +517,7 @@ def facts(title):
         "last": player.split()[-1] if player else "",
         "grade": grade,
         "team": team_from_title(title),
+        "notes": notes_from_title(title),
         "keyword": "",
         "categories": category_names(title),
         "tags": [],
@@ -544,15 +573,18 @@ def variation_parts(title):
     Only what the title states: a card with no grade in its title has no grade
     piece, and one naming no team has no team piece. The year and the maker are
     never pieces - every card in one set shares them, so they spend the
-    characters that tell two cards apart.
+    characters that tell two cards apart - and neither is a bracketed note,
+    which is kept aside as ``note`` for the one job it has: telling two cards
+    apart when their choices would otherwise read the same.
     """
     told = facts(title)
     number = str(told["card_num"] or "").strip()
     return {
         "number": ("#" + number) if number else "",
-        "player": _one_line(told["player"]),
+        "player": without_notes(told["player"]),
         "grade": grade_stated(title, told),
         "team": _one_line(told["team"]),
+        "note": _one_line(" ".join(told["notes"])),
     }
 
 
@@ -574,51 +606,119 @@ def _unique(label, taken, limit):
     return label
 
 
-def variation_label(title, taken=(), limit=VARIATION_LIMIT):
-    """A card choice eBay keeps whole: inside its limit, and unique.
+def _reading(part, aside="", limit=VARIATION_LIMIT):
+    """One card choice from a card's pieces, with a bracketed aside if asked.
 
-    Built from the pieces a buyer reads a card by - its number, the player, the
-    grade the title states and the team it names - in that order, so one set's
+    The pieces go in the order a buyer reads a card by - number, player, grade,
+    team - and are given up from the right when the reading is too long: the
+    team first, then the grade, then the player's own words. So a cut always
+    falls between words, and the card number, which is what tells two cards of
+    one set apart, stays. A number on its own says almost nothing about a card,
+    so when nothing but the number fits, as much of the whole reading as fits
+    between words is used instead.
+
+    ``aside`` is a title's bracketed words, put back only to tell two cards
+    apart. The card keeps as much of itself as it can and the aside gives up
+    its own words first - all of them, then only the first - so a long note
+    never costs the player or the grade. Returns "" when nothing fits whole, so
+    the caller can try shorter words rather than a cut one.
+    """
+    pieces = (part["number"], part["player"], part["grade"], part["team"])
+    identities = (pieces, pieces[:3], pieces[:2], pieces[:1])
+    words = str(aside or "").split()
+    tags = []
+    if words:
+        tags.append("(%s)" % _one_line(aside))
+        if len(words) > 1:
+            tags.append("(%s)" % words[0])
+    else:
+        tags.append("")
+    whole = _one_line(" ".join(words for words in
+                               (pieces + (tags[0],)) if words))
+    for identity in identities:
+        for tag in tags:
+            text = _one_line(" ".join(piece for piece in identity + (tag,)
+                                      if piece))
+            if not text or len(text) > limit:
+                continue
+            if text == pieces[0] and whole and whole != text:
+                return _fit(whole, limit)
+            return text
+    return _fit(whole, limit) if whole else ""
+
+
+def variation_label(title, taken=(), limit=VARIATION_LIMIT):
+    """One card choice on its own: :func:`variation_labels` for one title.
+
+    See :func:`variation_labels` for the pieces and for what happens when a
+    second card would read the same.
+    """
+    return variation_labels([title], taken, limit)[0]
+
+
+def variation_labels(titles, taken=(), limit=VARIATION_LIMIT):
+    """One card choice per title, each unique among all of them, in order.
+
+    A choice is built from the pieces a buyer reads a card by - its number, the
+    player, the grade the title states and the team it names - so one set's
     choices sort by card number and a card can be found in the menu.
 
-    A choice too long for eBay gives up its team first, then its grade, and
-    only then the end of the player's own name, so the cut always falls between
-    words. ``taken`` is every card choice already spoken for in this set; one
-    that is already there gets " (2)" and so on. A title that names none of the
-    four pieces is its own words, cut to fit - it is still the only thing there
-    is to tell that card from the others.
+    Brackets are left out: "(Miscut)", "(Trimmed)" and "(see photos)" are the
+    seller's notes about a card, not its name, and a menu full of them is a
+    menu that says nothing. They come back in only when two cards would read
+    the same without them, which is exactly when they are worth something: all
+    of the words when they fit, and the first one when they do not. A card with
+    no brackets - or two cards bracketed alike - falls back to " (2)", " (3)".
+
+    ``taken`` is every choice already spoken for outside this set. A title that
+    names none of the pieces is its own words, cut to fit: it is still the only
+    thing there is to tell that card from the others.
     """
     limit = max(1, int(limit))
     spoken = {_one_line(value).casefold() for value in taken or ()
               if _one_line(value)}
-    parts = variation_parts(title)
-    number, player, grade, team = (parts["number"], parts["player"],
-                                   parts["grade"], parts["team"])
-    attempts = (
-        (number, player, grade, team),
-        (number, player, grade),
-        (number, player),
-        (number,),
-    )
-    base = ""
-    for pieces in attempts:
-        text = _one_line(" ".join(piece for piece in pieces if piece))
-        if text and len(text) <= limit:
-            base = text
-            break
-    if not base:
-        #  Nothing fits whole: the longest reading, cut between words (or the
-        #  title itself when it names not one of the four pieces).
-        base = _fit(_one_line(" ".join(piece for piece in attempts[0] if piece))
-                    or _one_line(title), limit)
-    return _unique(base, spoken, limit)
+    titles = list(titles or ())
+    parts = [variation_parts(title) for title in titles]
+    plain = [_reading(part, "", limit) or _fit(title, limit)
+             for part, title in zip(parts, titles)]
+    shared = {}
+    for text in plain:
+        shared[text.casefold()] = shared.get(text.casefold(), 0) + 1
+    labels = ["" for _ in titles]
 
+    def give(index, candidates):
+        """The first of ``candidates`` nobody holds, given to that card."""
+        for candidate in candidates:
+            if candidate and candidate.casefold() not in spoken:
+                spoken.add(candidate.casefold())
+                labels[index] = candidate
+                return True
+        return False
 
-def variation_labels(titles, limit=VARIATION_LIMIT):
-    """One card choice per title, each unique among all of them, in order."""
-    labels, taken = [], set()
-    for title in titles or ():
-        label = variation_label(title, taken, limit)
-        taken.add(label.casefold())
-        labels.append(label)
+    def bracketed(index):
+        """The readings that put the title's bracketed words back in."""
+        note = parts[index]["note"]
+        if not note:
+            return []
+        words = note.split()
+        asides = [note, words[0]] if len(words) > 1 else [note]
+        return [_reading(parts[index], aside, limit) for aside in asides]
+
+    #  A card whose own title says what makes it different gets those words
+    #  first: otherwise which card was added before the other would decide it,
+    #  and the seller reading the menu would learn nothing either way.
+    for index, base in enumerate(plain):
+        if not (parts[index]["note"] and shared[base.casefold()] > 1):
+            continue
+        if not give(index, bracketed(index)):
+            #  Two cards bracketed alike: this one is told apart by a number,
+            #  after the words that say what it is, never by the plain reading
+            #  a card with no brackets is about to take.
+            told = _reading(parts[index], parts[index]["note"], limit) or base
+            give(index, [_unique(told, spoken, limit)])
+    for index, base in enumerate(plain):
+        if labels[index]:
+            continue
+        if not give(index, [base] + bracketed(index)):
+            give(index, [_unique(base, spoken, limit)])
     return labels
