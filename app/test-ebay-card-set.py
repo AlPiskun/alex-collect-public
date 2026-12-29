@@ -193,6 +193,38 @@ class CardSetTests(unittest.TestCase):
                           '#9 Bobby Rousseau Montreal Canadiens (2)'])
         self.assertEqual(len({row['label'] for row in rows}), 2)
 
+    #  The seller's own set: two cards whose titles differ only by what is in
+    #  brackets. The bracket is what tells a buyer which card is which, so it
+    #  goes to the card that has one - whichever was added first - and the card
+    #  without one keeps the plain choice.
+    MISCUT = '#43 Walter Tkaczuk Rookie Card (Miscut) 1969-70 O-Pee-Chee'
+    PLAIN = '#43 Walter Tkaczuk Rookie Card 1969-70 O-Pee-Chee'
+
+    def test_normalize_gives_the_bracket_to_the_card_that_has_one(self):
+        for order in ([self.PLAIN, self.MISCUT], [self.MISCUT, self.PLAIN]):
+            rows = [{'name': title} for title in order]
+            rows = [sets.card(dict(row, id=index, price='9', stock_quantity=1))
+                    for index, row in enumerate(rows)]
+            sets.normalize(rows)
+            self.assertEqual(sorted(row['label'] for row in rows),
+                             ['#43 Walter Tkaczuk Rookie Card',
+                              '#43 Walter Tkaczuk Rookie Card (Miscut)'],
+                             order)
+
+    def test_normalize_reads_an_old_drafts_whole_titles_again(self):
+        rows = [{'label': self.PLAIN, 'price': '9', 'quantity': 1},
+                {'label': self.MISCUT, 'price': '9', 'quantity': 1}]
+        self.assertEqual(sets.normalize(rows), 2)
+        self.assertEqual(sorted(row['label'] for row in rows),
+                         ['#43 Walter Tkaczuk Rookie Card',
+                          '#43 Walter Tkaczuk Rookie Card (Miscut)'])
+
+    def test_a_choice_leaves_brackets_out_when_nothing_collides(self):
+        row = sets.card({'id': 9, 'price': '9', 'stock_quantity': 1,
+                         'name': '1969-70 O-Pee-Chee Bobby Rousseau #9 Montreal '
+                                 'Canadiens (see photos)'})
+        self.assertEqual(row['label'], '#9 Bobby Rousseau Montreal Canadiens')
+
     def test_validate_refuses_a_choice_ebay_would_cut(self):
         rows = [dict(self.rows[0]), dict(self.rows[1], label='x' * 51)]
         with self.assertRaisesRegex(ValueError, '50 characters or fewer'):

@@ -329,6 +329,61 @@ def test_a_card_choice_fits_ebay():
           card_words.variation_label("A mystery card") == "A mystery card",
           card_words.variation_label("A mystery card"))
 
+    #  Brackets are the seller's note about a card - "(Miscut)", "(Trimmed)" -
+    #  not its name, so a choice leaves them out. They come back only to tell
+    #  two cards apart that would otherwise read the same.
+    noted = ("1969-70 O-Pee-Chee Bobby Rousseau #9 Montreal Canadiens "
+             "(see photos)")
+    check("a bracketed note is left out of the choice",
+          card_words.variation_label(noted) ==
+          "#9 Bobby Rousseau Montreal Canadiens",
+          card_words.variation_label(noted))
+    check("even when it sits in the middle of the title",
+          card_words.variation_label(
+              "1969-70 O-Pee-Chee Bobby (Bob) Rousseau #9 Montreal Canadiens")
+          == "#9 Bobby Rousseau Montreal Canadiens",
+          card_words.variation_label(
+              "1969-70 O-Pee-Chee Bobby (Bob) Rousseau #9 Montreal Canadiens"))
+    check("empty brackets leave nothing behind",
+          card_words.variation_label(noted.replace("(see photos)", "()")) ==
+          "#9 Bobby Rousseau Montreal Canadiens", "")
+
+    #  A title written number-first - "#43 Walter Tkaczuk Rookie Card (Miscut)
+    #  1969-70 O-Pee-Chee" - is the card's own words too: the year and maker at
+    #  its end are the same ones the rest of the set shares, so a choice is
+    #  more than the bare number the old reading was left with.
+    miscut = "#43 Walter Tkaczuk Rookie Card (Miscut) 1969-70 O-Pee-Chee"
+    plain = "#43 Walter Tkaczuk Rookie Card 1969-70 O-Pee-Chee"
+    check("a number-first title keeps the card's own words",
+          card_words.variation_label(miscut) ==
+          "#43 Walter Tkaczuk Rookie Card", card_words.variation_label(miscut))
+    check("the year and the maker at the end are not part of it",
+          "1969" not in card_words.variation_label(miscut) and
+          "Pee-Chee" not in card_words.variation_label(miscut),
+          card_words.variation_label(miscut))
+    for order in ([plain, miscut], [miscut, plain]):
+        pair = card_words.variation_labels(order)
+        check("two cards that read alike are told apart by the bracket, "
+              "whichever was added first (%s)" % order[0][:12],
+              set(pair) == {"#43 Walter Tkaczuk Rookie Card",
+                            "#43 Walter Tkaczuk Rookie Card (Miscut)"},
+              str(pair))
+        check("and the card without a bracket keeps the plain reading",
+              "#43 Walter Tkaczuk Rookie Card" in pair, str(pair))
+
+    long_note = ("1969-70 O-Pee-Chee Jean-Claude Bergeron-Vaillancourt #12 "
+                 "EX-MT 6 Chicago Black Hawks (Trimmed Top Left Corner)")
+    label = card_words.variation_labels(
+        [long_note, long_note.split(" (")[0]])[0]
+    check("a bracket too long for the limit gives one word of itself",
+          label.endswith("(Trimmed)") and len(label) <= 50, label)
+    check("and the card keeps its player and number through it",
+          label.startswith("#12 Jean-Claude"), label)
+    check("two cards bracketed alike fall back to a number",
+          card_words.variation_labels([plain, plain]) ==
+          ["#43 Walter Tkaczuk Rookie Card",
+           "#43 Walter Tkaczuk Rookie Card (2)"], "")
+
 
 # ------------------------------------------------------------------- 2. audit
 def test_the_audit():
