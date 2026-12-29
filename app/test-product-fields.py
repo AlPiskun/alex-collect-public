@@ -249,6 +249,87 @@ def test_the_title_says_it():
           "")
 
 
+# ------------------------------------------- 1b. the card choice eBay keeps
+def test_a_card_choice_fits_ebay():
+    """The value a buyer picks from a variation menu, built from the card.
+
+    eBay does not refuse a variation value longer than fifty characters - it
+    cuts it, and the seller's own set showed it: "1969-70 O-Pee-Chee Bobby
+    Rousseau #9 Montreal Cana", the team it named lost mid-word. So a card
+    choice is the card number, the player, the grade the title states and the
+    team it names, built to fit, and two cards never share one.
+    """
+    print()
+    print("== 1b. a card choice: unique, and inside eBay's fifty characters ==")
+    title = "1969-70 O-Pee-Chee Bobby Rousseau #9 Montreal Canadiens"
+    check("the limit is eBay's own cut at fifty characters",
+          card_words.VARIATION_LIMIT == 50, str(card_words.VARIATION_LIMIT))
+    check("the team is the words the title puts after the card number",
+          card_words.team_from_title(title) == "Montreal Canadiens",
+          card_words.team_from_title(title))
+    check("and it travels with the card's other facts",
+          card_words.facts(title)["team"] == "Montreal Canadiens",
+          str(card_words.facts(title)))
+    check("a title with nothing after its number names no team",
+          card_words.team_from_title("1973-74 O-Pee-Chee Jim Pappin #112") == "",
+          card_words.team_from_title("1973-74 O-Pee-Chee Jim Pappin #112"))
+    check("the choice is the number, the player and the team - in that order",
+          card_words.variation_label(title) == "#9 Bobby Rousseau Montreal Canadiens",
+          card_words.variation_label(title))
+    check("the year and the maker every card in a set shares are not in it",
+          "1969" not in card_words.variation_label(title) and
+          "Pee-Chee" not in card_words.variation_label(title),
+          card_words.variation_label(title))
+
+    #  A grade is a piece only when the title states one, wherever it states it.
+    graded = card_words.variation_label(
+        "1969-70 O-Pee-Chee Bobby Rousseau #9 Montreal Canadiens EX-MT 6")
+    check("a grade at the end of the title is in the choice",
+          graded == "#9 Bobby Rousseau EX-MT 6 Montreal Canadiens", graded)
+    middle = card_words.variation_label(
+        "1991 O-Pee-Chee Dallas Smith #12 EX-MT 6 Chicago Black Hawks")
+    check("a grade the title puts after the number is in it too",
+          middle == "#12 Dallas Smith EX-MT 6 Chicago Black Hawks", middle)
+    slabbed = card_words.variation_label(
+        "1969-70 O-Pee-Chee Bobby Rousseau #9 Montreal Canadiens PSA 8")
+    check("a graded card's own grade counts, and is not read as its team",
+          slabbed == "#9 Bobby Rousseau PSA 8 Montreal Canadiens", slabbed)
+    check("a card with no grade in its title has no grade in its choice",
+          "#9 Bobby Rousseau Montreal Canadiens" ==
+          card_words.variation_label(title), card_words.variation_label(title))
+
+    #  A long title gives up its team first, then its grade, then the end of the
+    #  player's name - and a cut always falls between words.
+    long_title = ("1991 O-Pee-Chee Jean-Claude Bergeron-Vaillancourt #12 EX-MT 6 "
+                  "Chicago Black Hawks Rookie Card")
+    label = card_words.variation_label(long_title)
+    check("a long choice is inside the limit", len(label) <= 50,
+          "%r %d" % (label, len(label)))
+    check("and is cut between words, never through one",
+          all(re.search(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(word),
+                        long_title) for word in label.split()),
+          label)
+    check("the card number survives every cut, because it is the card",
+          label.startswith("#12"), label)
+
+    #  Two cards the same in every piece the title states are one value to eBay
+    #  unless one of them says something of its own.
+    same = card_words.variation_labels([title, title, "A mystery card"])
+    check("no two card choices in one set are the same",
+          len({label.casefold() for label in same}) == 3, str(same))
+    check("the second one is numbered rather than merged",
+          same[0] == "#9 Bobby Rousseau Montreal Canadiens" and
+          same[1] == "#9 Bobby Rousseau Montreal Canadiens (2)", str(same))
+    check("every one of them fits",
+          all(len(label) <= 50 for label in same), str(same))
+
+    #  A title that names none of the four pieces is still a value - its own
+    #  words, cut - because it is the only thing there is to tell it apart.
+    check("a title naming no number, player, grade or team is its own words",
+          card_words.variation_label("A mystery card") == "A mystery card",
+          card_words.variation_label("A mystery card"))
+
+
 # ------------------------------------------------------------------- 2. audit
 def test_the_audit():
     print()
@@ -914,6 +995,7 @@ def test_the_panel_says_where_a_made_up_sku_came_from():
 
 def main():
     test_the_title_says_it()
+    test_a_card_choice_fits_ebay()
     test_the_audit()
     test_a_title_that_says_too_little_still_gets_a_sku()
     test_the_writes()

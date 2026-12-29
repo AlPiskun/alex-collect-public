@@ -8,6 +8,7 @@ import threading
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+import card_words
 import ebay_autofill
 import ebay_fill
 from sale_inputs import woo_get
@@ -15,8 +16,18 @@ from user_settings import normalize_web_url, read_woo_credentials
 
 
 def card(product):
+    """One chosen card, with the card choice eBay's variations editor gets.
+
+    The choice is not the website's title: eBay cuts a variation value at
+    fifty characters, and a title cut there loses the team it named. It is
+    built from the card's own pieces - number, player, grade, team - and the
+    whole title travels beside it, so the handoff page can show the seller
+    which card a short choice stands for.
+    """
     sport = ebay_fill.sport_of(product)
-    return {"id": product.get("id"), "label": ebay_fill.title_of(product),
+    title = ebay_fill.title_of(product)
+    return {"id": product.get("id"), "title": title,
+            "label": card_words.variation_label(title),
             "sku": str(product.get("sku") or ""),
             "price": str(product.get("price") or ""),
             "quantity": ebay_fill.stock_left(product),
@@ -124,6 +135,40 @@ def sort_result_indices(products, column, reverse=False):
     return [index for index, _ in known + unknown]
 
 
+def _one_line(value):
+    """One line of text, whatever whitespace was handed in."""
+    return re.sub(r"\s+", " ", str(value if value is not None else "")).strip()
+
+
+def normalize(rows):
+    """Give every row the card choice eBay keeps: short enough, and unique.
+
+    A draft saved before card choices were built from a card's own pieces
+    holds the website's whole title, which eBay cuts at fifty characters - and
+    two of those titles can be cut to the same words, which eBay merges into
+    one value. Only a row that breaks the rule is rebuilt, from the title the
+    draft carries (or from the label itself when it is an older draft without
+    one), so a card choice a person typed and that already fits is left exactly
+    as it is. Returns how many were rebuilt.
+    """
+    taken = set()
+    changed = 0
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        label = _one_line(row.get("label"))
+        if (label and len(label) <= card_words.VARIATION_LIMIT
+                and label.casefold() not in taken):
+            taken.add(label.casefold())
+            continue
+        source = _one_line(row.get("title")) or label
+        label = card_words.variation_label(source, taken)
+        row["label"] = label
+        taken.add(label.casefold())
+        changed += 1
+    return changed
+
+
 def validate(title, rows):
     if not title.strip() or len(title.strip()) > 80:
         raise ValueError("Enter a listing title of 1–80 characters.")
@@ -134,6 +179,12 @@ def validate(title, rows):
         label = str(row.get("label") or "").strip()
         if not label or label.casefold() in labels:
             raise ValueError("Every variation needs a unique, non-empty card choice.")
+        if len(label) > card_words.VARIATION_LIMIT:
+            raise ValueError(
+                "Every card choice must be %d characters or fewer - eBay cuts "
+                "a longer one mid-word, and two cards cut alike become one "
+                "value. \"%s\" is %d characters."
+                % (card_words.VARIATION_LIMIT, label, len(label)))
         labels.add(label.casefold())
         try:
             price = Decimal(str(row.get("price", "")))
@@ -179,20 +230,38 @@ def render(title, text, rows, settings=None):
                             '<img src="%s" alt="Photo %d for %s" draggable="true"></a>%s</div>' %
                             (esc(url), esc(url), index, esc(row.get("label")),
                              _snippet("Photo %d URL" % index, url)))
-        sections.append('<article><h2>%d. %s</h2><div class="snippets">%s</div>'
+        #  The choice is what eBay is given; the card's own title sits under
+        #  it so a seller reading the page knows which card a short choice -
+        #  "#9 Bobby Rousseau Montreal Canadiens" - stands for.
+        full = str(row.get("title") or "").strip()
+        subtitle = ('<p class="full">%s</p>' % esc(full)
+                    if full and full != str(row.get("label") or "").strip() else "")
+        sections.append('<article><h2>%d. %s</h2>%s<div class="snippets">%s</div>'
                         '<div class="images">%s</div></article>' %
-                        (number, esc(row.get('label')), ''.join(snippets),
+                        (number, esc(row.get('label')), subtitle,
+                         ''.join(snippets),
                          ''.join(pictures) or '<p>No website photos available.</p>'))
+    #  What every choice is made of, said on the page that hands the set over,
+    #  because a short choice - "#9 Bobby Rousseau Montreal Canadiens" - is not
+    #  the website's title and the seller should know why.
+    choice_note = ("<h2>Card choices</h2><p>A card choice says only what the "
+                   "title says about the card - its number, the player, the "
+                   "grade and the team - so every choice fits eBay's "
+                   "%d-character variation value and no two choices in this set "
+                   "are the same. The table of cards is not a buyer-selectable "
+                   "variation; create each variation in eBay.</p>"
+                   % card_words.VARIATION_LIMIT)
     template = template_url(settings)
     link = ('<a class="template" href="%s" target="_blank" rel="noopener">Open variations template</a>' % esc(template)
             if template else '<p>No variations template URL is set in User Settings.</p>')
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Card set handoff</title>
-<style>body{font:15px/1.5 system-ui,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#172033;background:#eef2f7}article{background:white;border:1px solid #d7dfeb;border-radius:12px;padding:20px;margin:18px 0}.note{background:#fff3d5;padding:14px}.snippets,.images{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}.snippet{font:13px/1.4 monospace;text-align:left;background:#f5f8fc;border:1px solid #cdd8e6;border-radius:8px;padding:9px;cursor:grab;max-width:100%%;overflow-wrap:anywhere}.image{display:flex;flex-direction:column;max-width:280px;gap:5px}.image img{max-width:260px;max-height:190px;object-fit:contain}.template{display:inline-block;background:#e53238;color:white;padding:10px;border-radius:8px}textarea{width:100%%;box-sizing:border-box}a{color:#176b70}</style></head><body>
+<style>body{font:15px/1.5 system-ui,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#172033;background:#eef2f7}article{background:white;border:1px solid #d7dfeb;border-radius:12px;padding:20px;margin:18px 0}.note{background:#fff3d5;padding:14px}.snippets,.images{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}.snippet{font:13px/1.4 monospace;text-align:left;background:#f5f8fc;border:1px solid #cdd8e6;border-radius:8px;padding:9px;cursor:grab;max-width:100%%;overflow-wrap:anywhere}.full{color:#52627a;margin:2px 0 0;overflow-wrap:anywhere}.image{display:flex;flex-direction:column;max-width:280px;gap:5px}.image img{max-width:260px;max-height:190px;object-fit:contain}.template{display:inline-block;background:#e53238;color:white;padding:10px;border-radius:8px}textarea{width:100%%;box-sizing:border-box}a{color:#176b70}</style></head><body>
 <h1>eBay card set handoff</h1><p class="note">Nothing is published or synced. In eBay, choose an eligible fixed-price category and create a Card choice for each row - or use <b>Fill the eBay form for me…</b> in the builder, which types these card choices, SKUs, prices, quantities and photos into the Edit variations form itself and still publishes nothing. Confirm stock, prices, photos, shipping and returns before publishing. The template link may open the template editor, not a new listing.</p>
 <p>Click a field to copy it or drag it to an eBay field. Images can be dragged where supported; some eBay upload controls require a local file. If so, open the photo and save it to your computer, then upload it. Image URL buttons copy links, not image files.</p>%s
 <h2>Listing title</h2>%s
-<h2>Card choices</h2><p>The table of cards is not a buyer-selectable variation; create each variation in eBay.</p>%s
-<script>document.querySelectorAll('.snippet').forEach(function(btn){btn.addEventListener('dragstart',function(e){e.dataTransfer.setData('text/plain',btn.dataset.value||'');e.dataTransfer.effectAllowed='copy'});btn.addEventListener('click',async function(){var value=btn.dataset.value||'';try{if(!navigator.clipboard)throw Error('clipboard unavailable');await navigator.clipboard.writeText(value)}catch(_){var box=document.createElement('textarea');box.value=value;document.body.appendChild(box);box.select();document.execCommand('copy');box.remove()}var old=btn.innerHTML;btn.textContent='Copied';setTimeout(function(){btn.innerHTML=old},900)})});</script></body></html>""" % (link, _snippet("Listing title", title.strip()), ''.join(sections))
+%s%s
+<script>document.querySelectorAll('.snippet').forEach(function(btn){btn.addEventListener('dragstart',function(e){e.dataTransfer.setData('text/plain',btn.dataset.value||'');e.dataTransfer.effectAllowed='copy'});btn.addEventListener('click',async function(){var value=btn.dataset.value||'';try{if(!navigator.clipboard)throw Error('clipboard unavailable');await navigator.clipboard.writeText(value)}catch(_){var box=document.createElement('textarea');box.value=value;document.body.appendChild(box);box.select();document.execCommand('copy');box.remove()}var old=btn.innerHTML;btn.textContent='Copied';setTimeout(function(){btn.innerHTML=old},900)})});</script></body></html>""" % (link, _snippet("Listing title", title.strip()),
+               choice_note, ''.join(sections))
 
 
 def open_handoff(path, app, open_path):
@@ -322,7 +391,8 @@ def open_builder(parent, app, base, open_path):
     progress.pack(anchor='w', padx=10, pady=(2, 0))
     ttk.Label(win, textvariable=status, wraplength=850).pack(anchor='w', padx=10)
     tree = ttk.Treeview(win, columns=('number', 'sku', 'price', 'qty'), show='tree headings', height=7, selectmode='extended')
-    tree.heading('#0', text='Card choice'); tree.heading('number', text='#'); tree.heading('sku', text='SKU'); tree.heading('price', text='Price CAD'); tree.heading('qty', text='Quantity')
+    tree.heading('#0', text='Card choice (max %d)' % card_words.VARIATION_LIMIT)
+    tree.heading('number', text='#'); tree.heading('sku', text='SKU'); tree.heading('price', text='Price CAD'); tree.heading('qty', text='Quantity')
     tree.column('#0', width=420); tree.column('number', width=45, stretch=False); tree.column('sku', width=170); tree.column('price', width=90); tree.column('qty', width=80)
     def redraw():
         redraw_selected(tree, state['rows'])
@@ -331,6 +401,10 @@ def open_builder(parent, app, base, open_path):
             product = state['results'][int(index)]
             if any(r.get('id') == product.get('id') for r in state['rows']): continue
             state['rows'].append(card(product))
+        #  Two cards the same in every piece their titles state would share one
+        #  card choice, and eBay merges two values with one name: the set is
+        #  numbered again as a whole, so each choice stays its own.
+        normalize(state['rows'])
         redraw()
     ttk.Button(win, text='Add selected cards ↓', command=add).pack(anchor='w', padx=10, pady=4)
     tree.pack(fill='x', padx=10)
@@ -342,7 +416,9 @@ def open_builder(parent, app, base, open_path):
         selected = tree.selection()
         if len(selected) != 1: return
         row = state['rows'][int(selected[0])]
-        for key, prompt in [('label','Card choice'), ('price','Price in CAD'), ('quantity','Quantity')]:
+        for key, prompt in [('label', 'Card choice (max %d characters)'
+                                     % card_words.VARIATION_LIMIT),
+                            ('price', 'Price in CAD'), ('quantity', 'Quantity')]:
             value = simpledialog.askstring('Edit card', prompt, initialvalue=str(row.get(key) if row.get(key) is not None else ''), parent=win)
             if value is None: break
             row[key] = value
@@ -363,8 +439,20 @@ def open_builder(parent, app, base, open_path):
         try:
             data = json.loads(Path(path).read_text(encoding='utf-8'))
             if not isinstance(data, dict) or not isinstance(data.get('cards'), list) or any(not isinstance(r, dict) or 'label' not in r for r in data['cards']): raise ValueError('Invalid card set draft')
-            title.set(str(data.get('title',''))); state['legacy_description'] = data.get('description', ''); state['rows'] = data['cards']; redraw()
-            status.set('Draft loaded. Recheck current website stock and prices before listing.')
+            title.set(str(data.get('title',''))); state['legacy_description'] = data.get('description', ''); state['rows'] = data['cards']
+            #  A draft saved before card choices were built from a card's own
+            #  pieces holds whole website titles, which eBay cuts at fifty
+            #  characters. Those are rebuilt here, from the title the draft
+            #  carries; a choice that already fits is left alone.
+            changed = normalize(state['rows'])
+            redraw()
+            status.set('Draft loaded. Recheck current website stock and prices before listing.'
+                       if not changed else
+                       'Draft loaded. %d card choice%s rebuilt to fit eBay\'s %d-'
+                       'character variation value. Recheck current website stock '
+                       'and prices before listing.'
+                       % (changed, '' if changed == 1 else 's',
+                          card_words.VARIATION_LIMIT))
         except (OSError, ValueError, TypeError) as exc: messagebox.showerror('Open draft', str(exc), parent=win)
     def export():
         try: page = render(title.get(), '', state['rows'], app.settings)

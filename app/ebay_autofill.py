@@ -213,6 +213,15 @@ def check_rows(rows):
         label = squash(row.get("label"))
         if not label or label.casefold() in labels:
             raise ValueError("Every variation needs a unique, non-empty card choice.")
+        if len(label) > card_words.VARIATION_LIMIT:
+            #  eBay does not refuse a longer value: its variations editor cuts
+            #  it at fifty characters, mid-word, and two cards cut at the same
+            #  place become one value. Typing one is typing a value the seller
+            #  cannot get back, so the run stops before it starts.
+            raise ValueError(
+                "A card choice can be at most %d characters - eBay cuts a "
+                "longer one, and two cut alike are one value. \"%s\" is %d."
+                % (card_words.VARIATION_LIMIT, label, len(label)))
         labels.add(label.casefold())
         price, quantity = squash(row.get("price")), squash(row.get("quantity"))
         if not price or not quantity:
