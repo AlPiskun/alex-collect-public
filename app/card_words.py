@@ -544,6 +544,12 @@ def facts(title):
 #: card choice is built to fit rather than left to be cut.
 VARIATION_LIMIT = 50
 
+#: How many characters eBay holds in a variation's own custom label - its
+#: "Custom label (SKU)". Longer than this is cut where it is typed, so two
+#: labels that differ only past the ceiling are one label by the time eBay
+#: reads them - and eBay refuses a set whose variations share a label.
+SKU_LIMIT = 80
+
 
 def _one_line(text):
     """One line of text, whatever whitespace was handed in."""
