@@ -32,6 +32,26 @@ def check(name, cond, extra=""):
         print("  FAIL  %s %s" % (name, extra))
 
 
+def run_csvs(run):
+    """The import file(s) a run was actually handed, from its own arguments.
+
+    Never a glob of the folder. The import file's name carries the second it
+    was written in, so two runs a second apart leave two files behind, and
+    ``next(folder.glob(...))`` then hands back the *older* one: the plugin's
+    answer is written against a file this run never wrote, every file in the
+    report comes back "unknown", and a panel that behaved perfectly is checked
+    as if it had lost the answer. A Windows run of these checks did exactly
+    that - one second per run is easy to spend there and not here - so what a
+    run was given is read from the run.
+    """
+    args = list((run or {}).get("args") or [])
+    files = []
+    for position, argument in enumerate(args):
+        if argument == "--csv" and position + 1 < len(args):
+            files.append(Path(args[position + 1]))
+    return files
+
+
 def load_harness():
     spec = importlib.util.spec_from_file_location(
         "panel", str(APP / "test-photo-panel.py"))
@@ -2598,8 +2618,7 @@ def test_one_click_import():
           args[args.index("--result") + 1].endswith("cs-import-result.json"),
           str(args))
 
-    made_csv = next((folder / "canadianshopper_products").glob(
-        "canadianshopper_import_*.csv"))
+    made_csv = run_csvs(import_run)[0]
     (folder / "canadianshopper_products" / "cs-import-result.json").write_text(
         json.dumps({"imported": [{"file": made_csv.name, "rows": 1,
                                   "drafts": 1}]}), encoding="utf-8")
@@ -2704,8 +2723,13 @@ def test_one_click_import_refusals():
                         if r["tool"].endswith("cs-import.py")), None)
             if run is None:
                 return None, []
-            csv_path = next((folder / "canadianshopper_products").glob(
-                "canadianshopper_import_*.csv"))
+            #  An older file is left in the folder on purpose: a run in a
+            #  later second leaves its own file behind too, which is what a
+            #  Windows run did, and a glob would answer with the wrong one.
+            decoy = (folder / "canadianshopper_products" /
+                     "canadianshopper_import_20000101_000000_01_of_01.csv")
+            decoy.write_text("card\nan older run\n", encoding="utf-8")
+            csv_path = run_csvs(run)[0]
             answer = make_answer(csv_path.name) if make_answer else None
             if answer is not None:
                 (folder / "canadianshopper_products" /
@@ -2780,8 +2804,7 @@ def test_one_click_import_refusals():
         find(parent, gui.ttk.Button,
              "List every website-only card...").invoke()
         run = next(r for r in app.runs if r["tool"].endswith("cs-import.py"))
-        csv_path = next((folder / "canadianshopper_products").glob(
-            "canadianshopper_import_*.csv"))
+        csv_path = run_csvs(run)[0]
         (folder / "canadianshopper_products" / "cs-import-result.json").write_text(
             json.dumps({"imported": [{"file": csv_path.name, "rows": 1,
                                       "drafts": 1}]}), encoding="utf-8")
@@ -3340,8 +3363,7 @@ def test_publisher_tally():
         find(parent, gui.ttk.Button,
              "List every website-only card...").invoke()
         run = next(r for r in app.runs if r["tool"].endswith("cs-import.py"))
-        name = next((folder / "canadianshopper_products").glob(
-            "canadianshopper_import_*.csv")).name
+        name = run_csvs(run)[0].name
         (folder / "canadianshopper_products" / "cs-import-result.json"
          ).write_text(json.dumps(
              {"imported": [],
