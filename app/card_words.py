@@ -129,6 +129,30 @@ VARIETY_TOKENS = (
 )
 
 
+def _variety_hits(title):
+    """The printings a title names: ``(words, [(phrase, token, end), ...])``.
+
+    ``words`` is the title as plain lower-case words - so "Dark-Back", "dark
+    back" and "Dark  Back" are all the two words ``dark back`` - and ``end`` is
+    where the phrase stops in that list, so a caller can read the printing out
+    of the title itself. The hits come in :data:`VARIETY_TOKENS` order, which is
+    what makes one title always produce one SKU; a printing is found once, so a
+    title naming "grey back" and "gray back" names the one printing twice.
+    """
+    words = re.sub(r"[^a-z0-9]+", " ", str(title or "").lower()).split()
+    hits, seen = [], set()
+    for phrase, token in VARIETY_TOKENS:
+        if token in seen:
+            continue
+        bits = phrase.split()
+        for index in range(len(words) - len(bits) + 1):
+            if words[index:index + len(bits)] == bits:
+                hits.append((phrase, token, index + len(bits)))
+                seen.add(token)
+                break
+    return words, hits
+
+
 def variety_tokens(title):
     """The SKU tokens a title's printing earns, in a stable order.
 
@@ -137,13 +161,35 @@ def variety_tokens(title):
     tokens. A title naming no printing returns an empty list and keeps the SKU
     a card has always had.
     """
-    words = re.sub(r"[^a-z0-9]+", " ", str(title or "").lower())
-    words = " %s " % re.sub(r"\s+", " ", words).strip()
-    found = []
-    for phrase, token in VARIETY_TOKENS:
-        if " %s " % phrase in words and token not in found:
-            found.append(token)
-    return found
+    return [token for _phrase, token, _end in _variety_hits(title)[1]]
+
+
+def variety_names(title):
+    """The printing a title names, written the way a buyer reads it.
+
+    A card choice is read by a person, so the printing is the words the title
+    itself uses, capitalised - "Dark Back", never the SKU's own "DB" - and a
+    printing the title names at the end of a longer phrase keeps it: "Corrected
+    Bio" is a different card from a bare "Corrected", so the word after those
+    two phrases comes with them.
+
+    A title naming no printing returns an empty list, and nothing is invented
+    for it: most cards were printed one way, and a printing guessed at is a
+    different card at a different price. Two printings named together come back
+    in the order the title reads them.
+    """
+    words, hits = _variety_hits(title)
+    names = []
+    for phrase, _token, end in sorted(hits, key=lambda hit: hit[2]):
+        start = end - len(phrase.split())
+        shown = [word.capitalize() for word in words[start:end]]
+        #  "Corrected Bio", "Uncorrected Bio": the words say which printing
+        #  *and* what was corrected, and half of that names no card.
+        if phrase in ("corrected", "uncorrected") and end < len(words) \
+                and words[end] == "bio":
+            shown.append("Bio")
+        names.append(" ".join(shown))
+    return names
 
 
 def sku_component(text):
@@ -292,9 +338,11 @@ def team_from_title(title):
     and what is stated elsewhere - the year and the maker ("... 1969-70
     O-Pee-Chee" at the end of a title is the same year and maker, written
     last), the grade ("EX-MT 6", or a slab's own "PSA 8") and the seller's
-    bracketed note ("(Miscut)"). A title with nothing else after its number
-    names no team, and none is made up for it: a guess at a club is a wrong
-    club on a live listing.
+    bracketed note ("(Miscut)"). The printing a title names - "Dark Back",
+    "Corrected Bio" - is taken out of it as well: that is the card, not the
+    club, and a card choice carries it in a piece of its own. A title with
+    nothing else after its number names no team, and none is made up for it: a
+    guess at a club is a wrong club on a live listing.
     """
     tail = _after_number(title, extract_card_number(title))
     if not tail:
@@ -305,6 +353,13 @@ def team_from_title(title):
     tail = _YEAR_RE.sub(" ", tail)
     for _canonical, pattern in KNOWN_BRANDS:
         tail = re.sub(r"\b" + pattern + r"\b", " ", tail, flags=re.IGNORECASE)
+    #  The printing, however the title spells it ("Dark-Back", "dark back"):
+    #  it is the card's own word and the choice carries it by itself, so the
+    #  team is what is left once it is gone.
+    for name in variety_names(title):
+        tail = re.sub(r"\b" + r"\W+".join(re.escape(word) for word in
+                                           name.lower().split()) + r"\b",
+                      " ", tail, flags=re.IGNORECASE)
     return _one_line(tail).strip(" \t-–—,;:")
 
 
@@ -516,6 +571,10 @@ def facts(title):
         "player": player,
         "last": player.split()[-1] if player else "",
         "grade": grade,
+        #  The printing a title names - "Dark Back", "Light Back" - read out in
+        #  words: a dark back and a light back of one card are two cards, and
+        #  the eBay choice has to say so (3.96).
+        "printing": variety_names(title),
         "team": team_from_title(title),
         "notes": notes_from_title(title),
         "keyword": "",
@@ -574,14 +633,19 @@ def _fit(text, limit):
 
 
 def variation_parts(title):
-    """The four pieces a card choice is made of: number, player, grade, team.
+    """The pieces a card choice is made of: number, player, grade, printing, team.
 
     Only what the title states: a card with no grade in its title has no grade
-    piece, and one naming no team has no team piece. The year and the maker are
-    never pieces - every card in one set shares them, so they spend the
-    characters that tell two cards apart - and neither is a bracketed note,
-    which is kept aside as ``note`` for the one job it has: telling two cards
-    apart when their choices would otherwise read the same.
+    piece, one naming no team has no team piece, and one that says nothing
+    about its printing has no printing piece. The year and the maker are never
+    pieces - every card in one set shares them, so they spend the characters
+    that tell two cards apart - and neither is a bracketed note, which is kept
+    aside as ``note`` for the one job it has: telling two cards apart when
+    their choices would otherwise read the same.
+
+    The printing is a piece of its own because it is a card of its own: a dark
+    back and a light back of one card are two products at two prices, and the
+    words that say which one this is are the last words a menu should lose.
     """
     told = facts(title)
     number = str(told["card_num"] or "").strip()
@@ -589,6 +653,7 @@ def variation_parts(title):
         "number": ("#" + number) if number else "",
         "player": without_notes(told["player"]),
         "grade": grade_stated(title, told),
+        "printing": _one_line(" ".join(told["printing"])),
         "team": _one_line(told["team"]),
         "note": _one_line(" ".join(told["notes"])),
     }
@@ -616,12 +681,17 @@ def _reading(part, aside="", limit=VARIATION_LIMIT):
     """One card choice from a card's pieces, with a bracketed aside if asked.
 
     The pieces go in the order a buyer reads a card by - number, player, grade,
-    team - and are given up from the right when the reading is too long: the
-    team first, then the grade, then the player's own words. So a cut always
-    falls between words, and the card number, which is what tells two cards of
-    one set apart, stays. A number on its own says almost nothing about a card,
-    so when nothing but the number fits, as much of the whole reading as fits
-    between words is used instead.
+    printing, team - and are given up from the least telling to the most when
+    the reading is too long: the team first, then the grade, then the printing,
+    then the player's own words. So a cut always falls between words, and the
+    card number, which is what tells two cards of one set apart, stays. The
+    printing outlasts the grade because it is what makes a dark back a
+    different card from the light back, while a grade is one card's condition:
+    "#12 Jean-Claude Bergeron-Vaillancourt Dark Back" still names two cards a
+    menu can tell apart, and the grade it gave up is on the card itself. A
+    number on its own says almost nothing about a card, so when nothing but the
+    number fits, as much of the whole reading as fits between words is used
+    instead.
 
     ``aside`` is a title's bracketed words, put back only to tell two cards
     apart. The card keeps as much of itself as it can and the aside gives up
@@ -629,8 +699,16 @@ def _reading(part, aside="", limit=VARIATION_LIMIT):
     never costs the player or the grade. Returns "" when nothing fits whole, so
     the caller can try shorter words rather than a cut one.
     """
-    pieces = (part["number"], part["player"], part["grade"], part["team"])
-    identities = (pieces, pieces[:3], pieces[:2], pieces[:1])
+    number, player, grade, printing, team = (part["number"], part["player"],
+                                             part["grade"], part["printing"],
+                                             part["team"])
+    pieces = (number, player, grade, printing, team)
+    #  Given up from the least telling to the most: no team, then no grade,
+    #  then no printing, then only the number. Written out rather than sliced,
+    #  because the printing sits inside the reading but is dropped after the
+    #  grade, not before it.
+    identities = (pieces, (number, player, grade, printing),
+                  (number, player, printing), (number, player), (number,))
     words = str(aside or "").split()
     tags = []
     if words:

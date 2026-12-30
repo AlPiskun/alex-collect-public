@@ -323,7 +323,7 @@ def test_a_card_choice_fits_ebay():
     check("every one of them fits",
           all(len(label) <= 50 for label in same), str(same))
 
-    #  A title that names none of the four pieces is still a value - its own
+    #  A title that names none of the pieces is still a value - its own
     #  words, cut - because it is the only thing there is to tell it apart.
     check("a title naming no number, player, grade or team is its own words",
           card_words.variation_label("A mystery card") == "A mystery card",
@@ -383,6 +383,82 @@ def test_a_card_choice_fits_ebay():
           card_words.variation_labels([plain, plain]) ==
           ["#43 Walter Tkaczuk Rookie Card",
            "#43 Walter Tkaczuk Rookie Card (2)"], "")
+
+    #  A printing is a card of its own: a dark back and a light back of one
+    #  number are two products at two prices, so the choice says which one it
+    #  is - in the title's own order, between the grade and the team, and never
+    #  read as the team. It used to be read as part of the team, where it was
+    #  the first thing given up when a long title did not fit, so the one word
+    #  that told the two cards apart was the word eBay never saw.
+    dark = ("1973-74 O-Pee-Chee Tom Komadoski #16 EX 5 Dark Back "
+            "Vancouver Canucks")
+    check("a title that names its printing says so in the choice",
+          card_words.variation_label(dark) ==
+          "#16 Tom Komadoski EX 5 Dark Back Vancouver Canucks",
+          card_words.variation_label(dark))
+    check("the printing is not read as part of the team",
+          card_words.team_from_title(dark) == "Vancouver Canucks",
+          card_words.team_from_title(dark))
+    check("and it travels with the card's own facts",
+          card_words.facts(dark)["printing"] == ["Dark Back"],
+          str(card_words.facts(dark)["printing"]))
+    check("a printing the title spells with a dash is the same printing",
+          card_words.variation_label(dark.replace("Dark Back", "Dark-Back")) ==
+          card_words.variation_label(dark),
+          card_words.variation_label(dark.replace("Dark Back", "Dark-Back")))
+    check("a card whose title names no printing has none made up for it",
+          card_words.variation_label(title) ==
+          "#9 Bobby Rousseau Montreal Canadiens" and
+          card_words.facts(title)["printing"] == [],
+          str(card_words.facts(title)["printing"]))
+    check("the printing and the SKU agree about which card this is",
+          card_words.variety_tokens(dark) == ["DB"] and
+          card_words.variety_names(dark) == ["Dark Back"],
+          "%s / %s" % (card_words.variety_tokens(dark),
+                       card_words.variety_names(dark)))
+
+    light = dark.replace("Dark Back", "Light Back")
+    pair = card_words.variation_labels([dark, light])
+    check("the two printings of one card are two choices",
+          len(pair) == 2 and len({label.casefold() for label in pair}) == 2,
+          str(pair))
+    check("and each says which printing it is",
+          "Dark Back" in pair[0] and "Light Back" in pair[1], str(pair))
+    check("both inside the limit, even where the longer printing is too long",
+          all(len(label) <= 50 for label in pair) and
+          pair[0] == "#16 Tom Komadoski EX 5 Dark Back Vancouver Canucks" and
+          pair[1] == "#16 Tom Komadoski EX 5 Light Back", str(pair))
+    check("whichever of them was added first",
+          set(card_words.variation_labels([light, dark])) == set(pair), "")
+
+    #  A printing outlasts the grade: dropping it is what would merge the two
+    #  cards back into one value, and a grade is one card's condition.
+    long_dark = ("1973-74 O-Pee-Chee Jean-Claude Bergeron-Vaillancourt #12 "
+                 "EX 5 Dark Back Montreal Canadiens")
+    label = card_words.variation_label(long_dark)
+    check("a long title keeps the printing after giving up its team",
+          label == "#12 Jean-Claude Bergeron-Vaillancourt Dark Back", label)
+    check("and is still inside the limit", len(label) <= 50,
+          "%r %d" % (label, len(label)))
+    check("a corrected-bio card keeps the words that name it",
+          card_words.variation_label(
+              "1970-71 O-Pee-Chee Guy Lafleur #148 Corrected Bio "
+              "Montreal Canadiens") ==
+          "#148 Guy Lafleur Corrected Bio Montreal Canadiens",
+          card_words.variation_label(
+              "1970-71 O-Pee-Chee Guy Lafleur #148 Corrected Bio "
+              "Montreal Canadiens"))
+    corrected = card_words.variation_labels(
+        ["1970-71 O-Pee-Chee Guy Lafleur #148 Corrected Bio Montreal Canadiens",
+         "1970-71 O-Pee-Chee Guy Lafleur #148 Uncorrected Bio Montreal "
+         "Canadiens"])
+    check("and neither print of it loses the word that tells them apart",
+          "Corrected Bio" in corrected[0] and
+          "Uncorrected Bio" in corrected[1] and
+          "Uncorrected" not in corrected[0].replace("Corrected", ""),
+          str(corrected))
+    check("both inside the limit", all(len(label) <= 50 for label in corrected),
+          str(corrected))
 
 
 # ------------------------------------------------------------------- 2. audit

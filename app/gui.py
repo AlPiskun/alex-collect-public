@@ -88,7 +88,7 @@ from user_settings import (default_scan_dir, has_woo_credentials,
                            restrict_file_permissions, site_admin_url,
                            sync_site_url_to_woo_keys)
 
-VERSION = "3.95"
+VERSION = "3.96"
 
 DEFAULT_SCAN_DIR = default_scan_dir()
 APP_NAME = "Alex Collect Control Panel"
@@ -1454,18 +1454,29 @@ defaults in User Settings fill in what a product does not say.
 **Create an eBay card set...** opens the builder for a multi-variation
 listing. Each card's *card choice* - the value a buyer picks from eBay's
 variation menu - is built from that card and nothing else: its number, the
-player, the grade the title states and the team it names, in that order.
-The year and the maker are never in it, because every card in one set
-shares them. eBay cuts a variation value at fifty characters rather than
-refusing it, so a choice too long gives up its team first, then its grade,
-and only then the end of the player's name - always between words. What a
-title puts in brackets - "(Miscut)", "(Trimmed)", "(see photos)" - is
+player, the grade the title states, the printing it names and the team it
+names, in that order. The year and the maker are never in it, because every
+card in one set shares them. eBay cuts a variation value at fifty characters
+rather than refusing it, so a choice too long gives up its team first, then
+its grade, then its printing, and only then the end of the player's name -
+always between words. The printing outlasts the grade because a card title
+that says *Dark Back* is a different card from the light back of the same
+number, at a different price, and dropping it is what would merge the two
+into one value a buyer cannot pick: "#16 Tom Komadoski EX 5 Dark Back
+Vancouver Canucks" is 50 characters, and a longer name reads "#12
+Jean-Claude Bergeron-Vaillancourt Dark Back". The printing is read the way
+the batch reads it - "Dark Back", "Light Back", "White Back", "Grey Back",
+"Corrected Bio", "Uncorrected Bio", in the title's own spelling - and a
+title naming none has none invented for it. What a title puts in brackets - "(Miscut)", "(Trimmed)", "(see photos)" - is
 left out, because it is a note about the card rather than its name; it comes
 back only when two cards would otherwise read the same, which is the one
 time it is worth something: all of its words when they fit, and the first
 one when they do not. A card with no such note, or two cards noted alike,
 still get " (2)" instead of a value eBay would merge. A draft saved before
-any of this has its choices rebuilt when it is opened.
+any of this has its choices rebuilt when it is opened - including a draft
+saved before a choice said which printing a card is, which is rebuilt rather
+than trusted, because a choice that leaves the printing out names the wrong
+card.
 
 Each card also carries a custom label of its own - eBay's *Custom label
 (SKU)* on its variation - because eBay refuses a whole multi-variation
@@ -2488,7 +2499,7 @@ TOOLTIPS = {
     "Choose the cards:": "What decides which unlisted cards come first - dearest, newest, oldest, cheapest, or in the order typed below; the choice is remembered",
     "Only this category:": "Leave blank to choose from the whole catalogue; type part of a category's name (hockey) to choose only from products filed under it",
     "These cards first:": "Titles, SKUs or product ids separated by commas, in the order you want them listed - used by \u201cIn the order I type\u201d, and anything not found is named on the console",
-    "Create an eBay card set...": "Choose in-stock website cards and prepare a manual eBay variation listing handoff - each card choice is the card number, player, grade and team, built to fit eBay's 50-character value, with a bracketed note kept only to tell two cards apart, and each card gets a custom label (SKU) of its own so eBay will not refuse the set as duplicates; nothing is published or synced",
+    "Create an eBay card set...": "Choose in-stock website cards and prepare a manual eBay variation listing handoff - each card choice is the card number, player, grade, printing (Dark Back, Corrected Bio) and team, built to fit eBay's 50-character value, with a bracketed note kept only to tell two cards apart, and each card gets a custom label (SKU) of its own so eBay will not refuse the set as duplicates; nothing is published or synced",
     "Find the cards to list next": "Read your website's catalogue and your eBay active listings, keep the dearest cards that are not on eBay yet and fit under your limit, and open the Quick List page for them - nothing is listed or changed",
     "Active listings eBay allows:": "How many active listings your eBay account may hold (250 on a free store); the number of cards chosen is this minus what is already listed",
     "Open the eBay listing page": "Open your eBay active-listings page in the browser, where the readings come from and where a listing is made",

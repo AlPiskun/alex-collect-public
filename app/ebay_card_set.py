@@ -140,6 +140,23 @@ def _one_line(value):
     return re.sub(r"\s+", " ", str(value if value is not None else "")).strip()
 
 
+def _says_printing(row, label):
+    """Whether ``label`` names every printing the row's own title names.
+
+    A title that says "Dark Back" is a different card from the light back of
+    the same number, and a choice that does not say so merges two cards into
+    one value - so a label saved before choices carried the printing is rebuilt
+    rather than trusted. A title naming no printing has nothing to keep, and a
+    label that does is left alone.
+    """
+    title = _one_line(row.get("title"))
+    if not title:
+        return True
+    said = label.casefold()
+    return all(name.casefold() in said
+               for name in card_words.variety_names(title))
+
+
 def normalize(rows):
     """Give every row the card choice eBay keeps: short enough, and unique.
 
@@ -148,9 +165,12 @@ def normalize(rows):
     characters - and two of those titles can be cut to the same words, which
     eBay merges into one value. Every choice in such a draft (a row with no
     ``title`` beside it) is rebuilt from that label, and a choice in a current
-    draft is rebuilt only when it breaks the rule: too long, empty, or the same
-    as another card's. A choice a person typed and that already fits is left
-    exactly as it is. Returns how many were rebuilt.
+    draft is rebuilt only when it breaks the rule: too long, empty, the same as
+    another card's, or silent about a printing its title names - a dark back
+    is a different card, and a draft saved before a choice said so would list
+    the light back and the dark back as one card. A choice a person typed and
+    that already says everything the title does is left exactly as it is.
+    Returns how many were rebuilt.
 
     The rows that are rebuilt are read together, because which of two cards
     gets the words in its brackets is not the order they were added in.
@@ -167,9 +187,11 @@ def normalize(rows):
             continue
         label = _one_line(row.get("label"))
         #  An old draft's label is the whole title and always goes; a current
-        #  draft's is kept unless it is too long, empty, or shared.
+        #  draft's is kept unless it is too long, empty, shared, or quiet about
+        #  the printing its own title names.
         if (label and len(label) <= card_words.VARIATION_LIMIT
-                and "title" in row and seen.get(label.casefold()) == 1):
+                and "title" in row and seen.get(label.casefold()) == 1
+                and _says_printing(row, label)):
             kept.append(label)
             continue
         broken.append(row)
@@ -375,11 +397,15 @@ def render(title, text, rows, settings=None):
     #  the website's title and the seller should know why.
     choice_note = ("<h2>Card choices</h2><p>A card choice says only what the "
                    "title says about the card - its number, the player, the "
-                   "grade and the team - so every choice fits eBay's "
+                   "grade, the printing (Dark Back, Light Back, Corrected Bio) "
+                   "and the team - so every choice fits eBay's "
                    "%d-character variation value and no two choices in this set "
                    "are the same. What a title puts in brackets is left out "
                    "unless two cards would otherwise read the same, and then it "
-                   "is what tells them apart. Each card also carries a custom "
+                   "is what tells them apart. A card whose title names its "
+                   "printing keeps it, because the dark back and the light "
+                   "back of one number are two cards a buyer must be able to "
+                   "pick between. Each card also carries a custom "
                    "label (SKU) of its own, because eBay refuses a set whose "
                    "variations share one - where the website gives two cards "
                    "the same SKU, the second takes one built from the card. The "
