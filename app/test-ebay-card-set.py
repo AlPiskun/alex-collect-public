@@ -240,6 +240,56 @@ class CardSetTests(unittest.TestCase):
     def test_unknown_stock_is_not_invented(self):
         self.assertIsNone(sets.card({'name': 'X'})['quantity'])
 
+    #  A printing is a card of its own. The seller's vintage sets hold a dark
+    #  back and a light back of the same number, and a choice that does not say
+    #  which one it is merges them into one value a buyer cannot pick.
+    DARK = ('1973-74 O-Pee-Chee Tom Komadoski #16 EX 5 Dark Back '
+            'Vancouver Canucks')
+    LIGHT = DARK.replace('Dark Back', 'Light Back')
+
+    def test_a_choice_says_which_printing_the_card_is(self):
+        row = sets.card({'id': 21, 'name': self.DARK, 'price': '9',
+                         'stock_quantity': 1})
+        self.assertIn('Dark Back', row['label'])
+        self.assertEqual(row['label'],
+                         '#16 Tom Komadoski EX 5 Dark Back Vancouver Canucks')
+        self.assertLessEqual(len(row['label']), sets.card_words.VARIATION_LIMIT)
+
+    def test_the_two_printings_of_one_card_are_two_choices(self):
+        for order in ([self.DARK, self.LIGHT], [self.LIGHT, self.DARK]):
+            rows = [sets.card({'id': index, 'name': title, 'price': '9',
+                               'stock_quantity': 1})
+                    for index, title in enumerate(order)]
+            sets.normalize(rows)
+            labels = sorted(row['label'] for row in rows)
+            self.assertEqual(labels, ['#16 Tom Komadoski EX 5 Dark Back '
+                                      'Vancouver Canucks',
+                                      '#16 Tom Komadoski EX 5 Light Back'],
+                             order)
+
+    def test_a_draft_saved_before_the_printing_is_read_again(self):
+        #  3.95 read the printing as part of the team, where a long title gave
+        #  it up: this choice fits and is unique, but it names the wrong card.
+        row = {'label': '#12 Jean-Claude Bergeron-Vaillancourt EX 5',
+               'title': '1973-74 O-Pee-Chee Jean-Claude Bergeron-Vaillancourt '
+                        '#12 EX 5 Dark Back Montreal Canadiens',
+               'price': '9', 'quantity': 1}
+        self.assertEqual(sets.normalize([row]), 1)
+        self.assertEqual(row['label'],
+                         '#12 Jean-Claude Bergeron-Vaillancourt Dark Back')
+
+    def test_a_choice_that_already_says_the_printing_is_left_alone(self):
+        row = {'label': '#9 Rod Seiling Dark Back NY Rangers NHL',
+               'title': '1973-74 O-Pee-Chee Rod Seiling #9 Dark Back NY Rangers',
+               'price': '9', 'quantity': 1}
+        self.assertEqual(sets.normalize([row]), 0)
+        self.assertEqual(row['label'], '#9 Rod Seiling Dark Back NY Rangers NHL')
+
+    def test_a_choice_without_a_printing_is_not_rebuilt_for_nothing(self):
+        row = {'label': '#9 Bobby Rousseau Montreal Canadiens',
+               'title': self.LONG_TITLE, 'price': '9', 'quantity': 1}
+        self.assertEqual(sets.normalize([row]), 0)
+
 class CustomLabelTests(unittest.TestCase):
     """eBay refuses a set whose variations share a custom label (its SKU).
 
